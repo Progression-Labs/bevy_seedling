@@ -19,53 +19,41 @@ pub use firewheel::rtaudio::*;
 #[cfg(not(target_arch = "wasm32"))]
 mod inner {
     use super::*;
-    use bevy_ecs::prelude::*;
     use bevy_log::{error, warn};
     use firewheel::rtaudio::rtaudio::RtAudioErrorType;
     use std::num::NonZeroU32;
 
-    use crate::{
-        SeedlingSystems,
-        context::{AudioContext, SampleRate, StreamRestartEvent},
-        platform::{self, *},
-        prelude::SeedlingStartupSystems,
-        resource_changed_without_insert,
-    };
+    use crate::{SeedlingSystems, context::AudioContext, platform::*};
 
     pub(super) fn build_plugin(app: &mut App) {
         app.init_resource::<AudioStreamConfig<RtAudioConfig>>()
-            .add_systems(
-                PostStartup,
-                start_stream.in_set(SeedlingStartupSystems::StreamInitialization),
-            )
-            .add_systems(
-                PostUpdate,
-                (crate::context::pre_restart_stream, restart_stream)
-                    .chain()
-                    .run_if(resource_changed_without_insert::<AudioStreamConfig<RtAudioConfig>>),
-            )
-            .add_systems(Last, poll_stream.in_set(SeedlingSystems::PollStream))
-            .add_observer(observe_restart);
+            .add_systems(Last, poll_stream.in_set(SeedlingSystems::PollStream));
+        add_stream_lifecycle::<RtAudioBackend>(app);
     }
 
-    fn start_stream(
-        mut context: ResMut<AudioContext>,
-        stream_config: Res<AudioStreamConfig<RtAudioConfig>>,
-        commands: Commands,
-    ) -> Result {
-        let sample_rate = context.with_store(|context, store| {
-            let stream = RtAudioStream::new(context, stream_config.0.clone())?;
+    struct RtAudioBackend;
+
+    impl StreamBackend for RtAudioBackend {
+        type Config = RtAudioConfig;
+        type Stream = RtAudioStream;
+        type Error = StartStreamError;
+
+        fn build(
+            context: &mut firewheel::FirewheelContext,
+            config: RtAudioConfig,
+        ) -> Result<(RtAudioStream, NonZeroU32), StartStreamError> {
+            let stream = RtAudioStream::new(context, config)?;
             let sample_rate = stream_sample_rate(&stream);
+            Ok((stream, sample_rate))
+        }
 
-            let previous = store.insert(stream);
-            debug_assert!(previous.is_none());
-
-            Ok::<_, StartStreamError>(sample_rate)
-        })?;
-
-        platform::initialize_stream(SampleRate::new(sample_rate), commands);
-
-        Ok(())
+        fn silent_rate(config: &RtAudioConfig) -> NonZeroU32 {
+            config
+                .config
+                .sample_rate
+                .and_then(NonZeroU32::new)
+                .unwrap_or(DEFAULT_SILENT_RATE)
+        }
     }
 
     fn poll_stream(mut context: ResMut<AudioContext>, mut commands: Commands) -> Result {
@@ -95,39 +83,6 @@ mod inner {
                 commands.trigger(RestartAudioStream);
             }
         }
-
-        Ok(())
-    }
-
-    fn observe_restart(
-        _: On<RestartAudioStream>,
-        mut config: ResMut<AudioStreamConfig<RtAudioConfig>>,
-    ) {
-        config.set_changed();
-    }
-
-    fn restart_stream(
-        stream_config: Res<AudioStreamConfig<RtAudioConfig>>,
-        mut context: ResMut<AudioContext>,
-        sample_rate: Res<SampleRate>,
-        mut commands: Commands,
-    ) -> Result {
-        let previous_rate = sample_rate.get();
-        let current_rate = context.with_store(|context, store| {
-            let _ = store.remove::<RtAudioStream>();
-
-            let stream = RtAudioStream::new(context, stream_config.0.clone())?;
-            let sample_rate = stream_sample_rate(&stream);
-            store.insert(stream);
-
-            Ok::<_, StartStreamError>(sample_rate)
-        })?;
-
-        sample_rate.set(current_rate);
-        commands.trigger(StreamRestartEvent {
-            previous_rate,
-            current_rate,
-        });
 
         Ok(())
     }

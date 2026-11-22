@@ -1,16 +1,12 @@
 //! Stream management for `cpal`.
 
-use bevy_app::prelude::*;
 use bevy_log::{error, warn};
 use firewheel::cpal::{self};
 
-use crate::{
-    SeedlingSystems,
-    context::{AudioContext, SampleRate, StreamRestartEvent},
-    platform::*,
-    prelude::SeedlingStartupSystems,
-    resource_changed_without_insert,
-};
+use core::num::NonZeroU32;
+use firewheel::FirewheelContext;
+
+use crate::{SeedlingSystems, context::AudioContext, platform::*};
 
 pub use firewheel::cpal::*;
 
@@ -41,40 +37,34 @@ impl Plugin for CpalPlatformPlugin {
         }
 
         app.init_resource::<AudioStreamConfig<CpalConfig>>()
-            .add_systems(
-                PostStartup,
-                start_stream.in_set(SeedlingStartupSystems::StreamInitialization),
-            )
-            .add_systems(
-                PostUpdate,
-                (crate::context::pre_restart_stream, restart_stream)
-                    .chain()
-                    .run_if(resource_changed_without_insert::<AudioStreamConfig<CpalConfig>>),
-            )
-            .add_systems(Last, poll_stream.in_set(SeedlingSystems::PollStream))
-            .add_observer(observe_restart);
+            .add_systems(Last, poll_stream.in_set(SeedlingSystems::PollStream));
+        add_stream_lifecycle::<CpalBackend>(app);
     }
 }
 
-fn start_stream(
-    mut context: ResMut<AudioContext>,
-    stream_config: Res<AudioStreamConfig<CpalConfig>>,
-    commands: Commands,
-) -> Result {
-    // TODO: it's not possible for the user to recover if this fails
-    let sample_rate = context.with_store(|context, store| {
-        let stream = cpal::CpalStream::new(context, stream_config.0.clone())?;
+struct CpalBackend;
+
+impl StreamBackend for CpalBackend {
+    type Config = CpalConfig;
+    type Stream = cpal::CpalStream;
+    type Error = StartStreamError;
+
+    fn build(
+        context: &mut FirewheelContext,
+        config: CpalConfig,
+    ) -> Result<(cpal::CpalStream, NonZeroU32), StartStreamError> {
+        let stream = cpal::CpalStream::new(context, config)?;
         let sample_rate = stream.info().sample_rate;
+        Ok((stream, sample_rate))
+    }
 
-        let previous = store.insert(stream);
-        debug_assert!(previous.is_none());
-
-        Ok::<_, StartStreamError>(sample_rate)
-    })?;
-
-    super::initialize_stream(SampleRate::new(sample_rate), commands);
-
-    Ok(())
+    fn silent_rate(config: &CpalConfig) -> NonZeroU32 {
+        config
+            .output
+            .desired_sample_rate
+            .and_then(NonZeroU32::new)
+            .unwrap_or(DEFAULT_SILENT_RATE)
+    }
 }
 
 fn poll_stream(mut context: ResMut<AudioContext>, mut commands: Commands) -> Result {
@@ -128,38 +118,6 @@ fn poll_stream(mut context: ResMut<AudioContext>, mut commands: Commands) -> Res
             },
         }
     }
-
-    Ok(())
-}
-
-fn observe_restart(_: On<RestartAudioStream>, mut config: ResMut<AudioStreamConfig<CpalConfig>>) {
-    config.set_changed();
-}
-
-fn restart_stream(
-    stream_config: Res<AudioStreamConfig<CpalConfig>>,
-    mut graph: ResMut<AudioContext>,
-    sample_rate: Res<SampleRate>,
-    mut commands: Commands,
-) -> Result {
-    // drop it like it's hot
-    let current_rate = graph.with_store(|context, store| {
-        let _ = store.remove::<cpal::CpalStream>();
-
-        let stream = cpal::CpalStream::new(context, stream_config.0.clone())?;
-        let sample_rate = stream.info().sample_rate;
-        store.insert(stream);
-
-        Ok::<_, StartStreamError>(sample_rate)
-    })?;
-
-    let previous_rate = sample_rate.get();
-    sample_rate.set(current_rate);
-
-    commands.trigger(StreamRestartEvent {
-        previous_rate,
-        current_rate,
-    });
 
     Ok(())
 }

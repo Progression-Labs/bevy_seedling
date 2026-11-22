@@ -187,9 +187,9 @@ impl SpatialListeners<'_, '_> {
                 let (t, r) = (transform.translation, transform.rotation);
                 // Scalar casts compile against both plain-f32 bevy and
                 // `transform_f64` forks — audio math stays f32 either way.
-                #[allow(trivial_numeric_casts)]
+                #[allow(trivial_numeric_casts, clippy::unnecessary_cast)]
                 let translation = Vec3::new(t.x as f32, t.y as f32, t.z as f32);
-                #[allow(trivial_numeric_casts)]
+                #[allow(trivial_numeric_casts, clippy::unnecessary_cast)]
                 let rotation = Quat::from_xyzw(r.x as f32, r.y as f32, r.z as f32, r.w as f32);
                 let kind = SpatialKind::from(kind);
                 let distance = match kind {
@@ -233,7 +233,7 @@ fn extract_effect_transform(
     transforms: &Query<&GlobalTransform>,
 ) -> Option<Vec3> {
     // Scalar casts compile against both plain-f32 bevy and `transform_f64` forks.
-    #[allow(trivial_numeric_casts)]
+    #[allow(trivial_numeric_casts, clippy::unnecessary_cast)]
     fn translation_f32(global: &GlobalTransform) -> Vec3 {
         let t = global.translation();
         Vec3::new(t.x as f32, t.y as f32, t.z as f32)
@@ -337,7 +337,7 @@ mod test {
             listeners.nearest_listener(emitter).unwrap()
         });
 
-        assert_eq!(closest.0, positions[1]);
+        assert_eq!(closest.0, positions[1].translation);
     }
 
     #[test]

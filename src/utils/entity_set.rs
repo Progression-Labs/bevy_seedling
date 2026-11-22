@@ -141,6 +141,10 @@ impl DoubleEndedIterator for OrderedEntitySetIter<'_> {
 unsafe impl EntitySetIterator for OrderedEntitySetIter<'_> {}
 
 #[cfg(feature = "reflect")]
+#[allow(
+    clippy::unnecessary_as_slice,
+    reason = "on the `Vec`, `iter` resolves to a trait's that yields `Entity` by value; the slice's yields the `&Entity` reflection needs"
+)]
 mod reflect {
     use super::*;
     use bevy_reflect::{FromReflect, PartialReflect, Typed, set::SetInfo};
