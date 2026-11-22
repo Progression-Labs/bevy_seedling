@@ -203,6 +203,12 @@ fn initialize_context(firewheel_config: Res<AudioContextConfig>, mut commands: C
 }
 
 /// An event triggered when the audio stream first initializes.
+///
+/// A built-in backend whose stream could not be built still starts the graph, at the
+/// configured rate (48 kHz when none is named): [`StreamOutage`] says whether audio is
+/// silent, and the stream a retry builds sends a [`StreamRestartEvent`] with its own rate.
+///
+/// [`StreamOutage`]: crate::platform::StreamOutage
 #[derive(Event, Debug)]
 pub struct StreamStartEvent {
     /// The sample rate of the initialized stream.

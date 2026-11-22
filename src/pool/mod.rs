@@ -473,6 +473,18 @@ fn apply_snapshots(
 ) {
     let rates_changed = trigger.previous_rate != trigger.current_rate;
 
+    // Samples are resampled to the stream's rate as they load, so every loaded sample is
+    // loaded again at the new one, not only those playing now: one loaded while no stream could
+    // start (at the silent rate) or before a device change would otherwise play at the wrong
+    // pitch.
+    if rates_changed {
+        for id in assets.ids().collect::<Vec<_>>() {
+            if let Some(path) = server.get_path(id) {
+                server.reload(path.into_owned());
+            }
+        }
+    }
+
     for (entity, snapshot, player, mut settings, has_queued, has_sampler) in &mut sample_players {
         let active = has_queued || has_sampler;
         let mut commands = commands.entity(entity);
@@ -480,9 +492,9 @@ fn apply_snapshots(
         if rates_changed && active {
             let new_player = player.clone();
 
-            if let Some(sample) = new_player.sample.path() {
+            // Reloaded above; removed so the player waits for the new one.
+            if new_player.sample.path().is_some() {
                 assets.remove(&new_player.sample);
-                server.reload(sample);
             }
 
             settings.play();
@@ -884,6 +896,54 @@ mod test {
 
     #[derive(PoolLabel, Clone, Debug, PartialEq, Eq, Hash)]
     struct TestPool;
+
+    /// A sample loaded but not playing when the stream's rate changes is loaded again at the new
+    /// rate (one loaded while no stream could start would otherwise keep the silent rate's).
+    #[test]
+    fn a_rate_change_reloads_samples_not_playing() {
+        use crate::context::{SampleRate, StreamRestartEvent};
+        use core::num::NonZeroU32;
+
+        let mut app = prepare_app(|| {});
+        let handle = run(&mut app, |server: Res<AssetServer>| {
+            server.load::<crate::sample::AudioSample>("caw.ogg")
+        });
+
+        let frames = |app: &mut App| {
+            app.world()
+                .resource::<Assets<crate::sample::AudioSample>>()
+                .get(&handle)
+                .map(|sample| sample.get().len_frames())
+        };
+        let wait_for = |app: &mut App, until: &dyn Fn(Option<u64>) -> bool| {
+            let start = Instant::now();
+            while !until(frames(app)) {
+                assert!(
+                    start.elapsed().as_secs() < 10,
+                    "the sample did not load (or reload) in 10 s"
+                );
+                app.update();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            frames(app).unwrap()
+        };
+
+        let at_48k = wait_for(&mut app, &|frames| frames.is_some());
+
+        let previous_rate = app.world().resource::<SampleRate>().get();
+        let current_rate = NonZeroU32::new(previous_rate.get() / 2).unwrap();
+        app.world().resource::<SampleRate>().set(current_rate);
+        app.world_mut().trigger(StreamRestartEvent {
+            previous_rate,
+            current_rate,
+        });
+
+        let halved = wait_for(&mut app, &|frames| frames.is_some_and(|f| f != at_48k));
+        assert!(
+            halved.abs_diff(at_48k / 2) <= 2,
+            "{at_48k} frames at {previous_rate} Hz, {halved} at {current_rate} Hz"
+        );
+    }
 
     #[test]
     fn test_spawn() {

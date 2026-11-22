@@ -97,13 +97,29 @@ pub(crate) trait StreamBackend: 'static {
 /// A stream that cannot be built (the output device went away, the sound server is down:
 /// "PulseAudio disconnected") leaves the app running without sound rather than failing the
 /// system that built it, which Bevy's default error handler turns into a panic. The failure is
-/// logged once as a warning, later failures at debug, and the stream is built again after
-/// [`StreamOutage::FIRST_RETRY`], each further failure doubling the wait up to
+/// logged once as a warning, later failures at debug (a backend may log its own attempt: cpal's
+/// "Attempting to start CPAL audio stream..." comes with every retry), and the stream is built
+/// again after [`StreamOutage::FIRST_RETRY`], each further failure doubling the wait up to
 /// [`StreamOutage::MAX_RETRY`]. A build enumerates the host's devices on the main thread (a
 /// frame's hitch), so a sound server that stays down costs one every half minute, not one a
-/// frame; a stream back up is logged once at info.
+/// frame. A stream that stops again within [`StreamOutage::FIRST_RETRY`] of being built counts
+/// as one more failure, so a device that fails as soon as it opens backs off the same way. A
+/// stream back up is logged at info.
+///
+/// While silent, [`SeedlingSystems::Queue`] and [`SeedlingSystems::Flush`] do not run: nothing
+/// would process the events, and Firewheel would keep them until a stream took them. Parameter
+/// changes wait in the components' diff baselines and go out as one diff when the stream is
+/// back, and [`PreStreamRestartEvent`][crate::context::PreStreamRestartEvent] is not sent for
+/// the retries (the snapshot taken when the stream was lost stands).
+///
+/// [`SeedlingSystems::Queue`]: crate::SeedlingSystems::Queue
+/// [`SeedlingSystems::Flush`]: crate::SeedlingSystems::Flush
 #[derive(Resource, Debug, Default)]
-pub struct StreamOutage(Option<Outage>);
+pub struct StreamOutage {
+    outage: Option<Outage>,
+    /// When the playing stream was built, and how many failures came before it.
+    built: Option<(Instant, u32)>,
+}
 
 #[derive(Debug)]
 struct Outage {
@@ -112,19 +128,19 @@ struct Outage {
 }
 
 impl StreamOutage {
-    /// The wait before the first retry.
+    /// The wait before the first retry, and how long a stream must play to end an outage.
     pub const FIRST_RETRY: Duration = Duration::from_secs(1);
     /// The longest wait between retries.
     pub const MAX_RETRY: Duration = Duration::from_secs(30);
 
     /// Whether audio is silent for want of a stream.
     pub fn is_silent(&self) -> bool {
-        self.0.is_some()
+        self.outage.is_some()
     }
 
-    /// How many builds in a row have failed (0 while a stream plays).
+    /// How many failures in a row the outage has seen (0 while a stream plays).
     pub fn failures(&self) -> u32 {
-        self.0.as_ref().map_or(0, |outage| outage.failures)
+        self.outage.as_ref().map_or(0, |outage| outage.failures)
     }
 
     /// The wait after the `failures`th failure in a row.
@@ -134,56 +150,77 @@ impl StreamOutage {
             .min(Self::MAX_RETRY)
     }
 
+    /// The failures before the playing stream, if it was built too recently to have ended them.
+    fn recent_failures(&self) -> Option<u32> {
+        self.built
+            .filter(|(at, _)| at.elapsed() < Self::FIRST_RETRY)
+            .map(|(_, failures)| failures)
+    }
+
     fn failed(&mut self, error: &dyn Display) {
-        let failures = self.failures() + 1;
+        let before = match &self.outage {
+            Some(outage) => outage.failures,
+            None => self.recent_failures().unwrap_or(0),
+        };
+        let failures = before + 1;
         let wait = Self::wait(failures);
         if failures == 1 {
             warn!(
-                "audio stream could not be built: {error}; audio is silent until it can, \
+                "audio stream unavailable: {error}; audio is silent until it can be built, \
                  retrying from {:?} to every {:?}",
                 Self::FIRST_RETRY,
                 Self::MAX_RETRY,
             );
         } else {
-            debug!(
-                "audio stream still cannot be built ({failures} tries): {error}; next in {wait:?}"
-            );
+            debug!("audio stream still unavailable ({failures} tries): {error}; next in {wait:?}");
         }
-        self.0 = Some(Outage {
+        self.outage = Some(Outage {
             failures,
             retry_at: Instant::now() + wait,
         });
+        self.built = None;
     }
 
-    fn restored(&mut self) {
-        if let Some(outage) = self.0.take() {
-            info!(
-                "audio stream built after {} failed tries; audio is back",
-                outage.failures
-            );
+    fn built(&mut self) {
+        let failures = self.outage.take().map_or(0, |outage| outage.failures);
+        if failures > 0 {
+            info!("audio stream built after {failures} failed tries; audio is back");
         }
+        self.built = Some((Instant::now(), failures));
     }
 
     fn due(&self) -> bool {
-        self.0
+        self.outage
             .as_ref()
             .is_some_and(|outage| Instant::now() >= outage.retry_at)
     }
+}
+
+/// A run condition: a stream is playing (no [`StreamOutage`], or not silent).
+pub fn stream_playing(outage: Option<Res<StreamOutage>>) -> bool {
+    outage.is_none_or(|outage| !outage.is_silent())
 }
 
 /// Give a backend its stream's start (in [`PostStartup`]), its restart (in [`PostUpdate`], when
 /// [`AudioStreamConfig`] changes or [`RestartAudioStream`] is triggered) and its retries while
 /// silent ([`StreamOutage`]).
 pub(crate) fn add_stream_lifecycle<B: StreamBackend>(app: &mut App) {
+    use crate::SeedlingSystems;
+
     app.init_resource::<StreamOutage>()
+        .configure_sets(Last, SeedlingSystems::Queue.run_if(stream_playing))
+        .configure_sets(Last, SeedlingSystems::Flush.run_if(stream_playing))
         .add_systems(
             PostStartup,
             start_stream::<B>.in_set(SeedlingStartupSystems::StreamInitialization),
         )
-        .add_systems(Update, retry_stream)
+        .add_systems(Update, retry_stream::<B::Config>)
         .add_systems(
             PostUpdate,
-            (crate::context::pre_restart_stream, restart_stream::<B>)
+            (
+                crate::context::pre_restart_stream.run_if(stream_playing),
+                restart_stream::<B>,
+            )
                 .chain()
                 .run_if(resource_changed_without_insert::<AudioStreamConfig<B::Config>>),
         )
@@ -207,16 +244,25 @@ fn build_stream<B: StreamBackend>(
     })
 }
 
+/// Start the stream. One that cannot be built still starts the graph, at
+/// [`StreamBackend::silent_rate`], so the graph's I/O is wired and samples load; the stream the
+/// retry builds sends [`StreamRestartEvent`] with its own rate.
 fn start_stream<B: StreamBackend>(
     mut context: ResMut<AudioContext>,
     config: Res<AudioStreamConfig<B::Config>>,
     mut outage: ResMut<StreamOutage>,
     commands: Commands,
 ) {
-    let rate = build_stream::<B>(&mut context, &config).unwrap_or_else(|error| {
-        outage.failed(&error);
-        B::silent_rate(&config.0)
-    });
+    let rate = match build_stream::<B>(&mut context, &config) {
+        Ok(rate) => {
+            outage.built();
+            rate
+        }
+        Err(error) => {
+            outage.failed(&error);
+            B::silent_rate(&config.0)
+        }
+    };
 
     initialize_stream(SampleRate::new(rate), commands);
 }
@@ -230,7 +276,7 @@ fn restart_stream<B: StreamBackend>(
 ) {
     match build_stream::<B>(&mut context, &config) {
         Ok(current_rate) => {
-            outage.restored();
+            outage.built();
 
             let previous_rate = sample_rate.get();
             sample_rate.set(current_rate);
@@ -244,16 +290,31 @@ fn restart_stream<B: StreamBackend>(
     }
 }
 
-fn retry_stream(outage: Res<StreamOutage>, mut commands: Commands) {
+/// Build the stream again once an outage's wait is over.
+fn retry_stream<C: Send + Sync + 'static>(
+    outage: Res<StreamOutage>,
+    mut config: ResMut<AudioStreamConfig<C>>,
+) {
     if outage.due() {
-        commands.trigger(RestartAudioStream);
+        config.set_changed();
     }
 }
 
+/// A backend asks for a restart when its stream stops. While silent the retry decides when the
+/// stream is built next, and a stream that stops within [`StreamOutage::FIRST_RETRY`] of being
+/// built is one more failure rather than a rebuild this frame.
 fn observe_restart<C: Send + Sync + 'static>(
     _: On<RestartAudioStream>,
     mut config: ResMut<AudioStreamConfig<C>>,
+    mut outage: ResMut<StreamOutage>,
 ) {
+    if outage.is_silent() {
+        return;
+    }
+    if outage.recent_failures().is_some() {
+        outage.failed(&"the stream stopped within a second of starting");
+        return;
+    }
     config.set_changed();
 }
 
@@ -328,6 +389,10 @@ mod test {
             },
         );
         add_stream_lifecycle::<Flaky>(&mut app);
+        app.init_resource::<Flushes>().add_systems(
+            Last,
+            (|mut flushes: ResMut<Flushes>| flushes.0 += 1).in_set(crate::SeedlingSystems::Flush),
+        );
         app.finish();
         app.cleanup();
         app
@@ -344,10 +409,34 @@ mod test {
     fn retry_now(app: &mut App) {
         app.world_mut()
             .resource_mut::<StreamOutage>()
-            .0
+            .outage
             .as_mut()
             .expect("an outage to retry")
             .retry_at = Instant::now();
+    }
+
+    /// Hold the next retry off for as long as the test runs, whatever the clock does.
+    fn retry_later(app: &mut App) {
+        app.world_mut()
+            .resource_mut::<StreamOutage>()
+            .outage
+            .as_mut()
+            .expect("an outage to hold")
+            .retry_at = Instant::now() + Duration::from_secs(3600);
+    }
+
+    #[derive(Resource, Default)]
+    struct Flushes(u32);
+
+    fn flushes(app: &App) -> u32 {
+        app.world().resource::<Flushes>().0
+    }
+
+    /// Lets the stream built in a test play past [`StreamOutage::FIRST_RETRY`].
+    fn age_stream(app: &mut App) {
+        let mut outage = app.world_mut().resource_mut::<StreamOutage>();
+        let (at, _) = outage.built.as_mut().expect("a playing stream");
+        *at -= StreamOutage::FIRST_RETRY;
     }
 
     /// The sound server going away (#800: "PulseAudio disconnected" under a running game) leaves
@@ -364,13 +453,24 @@ mod test {
             SILENT,
             "the graph runs at the configured rate meanwhile"
         );
+        retry_later(&mut app);
 
-        // What `poll_stream` does on "audio stream stopped": the restart fails too.
+        // What `poll_stream` does on "audio stream stopped": while silent, the retry decides.
         app.world_mut().trigger(RestartAudioStream);
         for _ in 0..10 {
             app.update();
         }
-        assert_eq!(outage(&app).failures(), 2, "one retry, not one a frame");
+        assert_eq!(outage(&app).failures(), 1, "no rebuild a frame");
+        assert_eq!(
+            flushes(&app),
+            0,
+            "nothing is flushed to a context with no stream"
+        );
+
+        retry_now(&mut app);
+        app.update();
+        assert_eq!(outage(&app).failures(), 2, "the retry failed and backs off");
+        retry_later(&mut app);
         assert!(app.world().resource::<Restarts>().0.is_empty());
 
         server.0.store(true, Ordering::Relaxed);
@@ -379,15 +479,57 @@ mod test {
         assert!(!outage(&app).is_silent(), "the retry built the stream");
         assert_eq!(rate(&app), BUILT);
         assert_eq!(app.world().resource::<Restarts>().0, [(SILENT, BUILT)]);
+        app.update();
+        assert!(flushes(&app) > 0, "events flow again");
 
         // A playing stream lost, and its restart failing: the panic #800 saw.
+        age_stream(&mut app);
         server.0.store(false, Ordering::Relaxed);
         app.world_mut().trigger(RestartAudioStream);
+        app.update();
+        assert_eq!(outage(&app).failures(), 1, "a new outage, warned anew");
+        assert_eq!(rate(&app), BUILT, "the rate stays the last stream's");
+        let flushed = flushes(&app);
         for _ in 0..10 {
             app.update();
         }
-        assert_eq!(outage(&app).failures(), 1, "a new outage, warned anew");
-        assert_eq!(rate(&app), BUILT, "the rate stays the last stream's");
+        assert_eq!(flushes(&app), flushed);
+    }
+
+    /// A stream that builds and stops at once (a device that fails as it opens) backs off like
+    /// one that will not build, instead of being rebuilt every frame.
+    #[test]
+    fn a_stream_that_stops_as_it_starts_backs_off() {
+        let server = SoundServer(Arc::new(AtomicBool::new(true)));
+        let mut app = app(&server);
+        app.update();
+        assert!(!outage(&app).is_silent());
+
+        let builds = |app: &App| app.world().resource::<Restarts>().0.len();
+        for attempt in 1..=3 {
+            app.world_mut().trigger(RestartAudioStream);
+            app.update();
+            assert_eq!(outage(&app).failures(), attempt, "stopped as it started");
+            assert_eq!(builds(&app), attempt as usize - 1);
+            retry_now(&mut app);
+            app.update();
+            assert!(!outage(&app).is_silent(), "the retry built it");
+            assert_eq!(builds(&app), attempt as usize);
+        }
+        assert_eq!(
+            StreamOutage::wait(outage(&app).recent_failures().unwrap() + 1),
+            Duration::from_secs(8),
+            "the next stop waits longer"
+        );
+
+        age_stream(&mut app);
+        app.world_mut().trigger(RestartAudioStream);
+        app.update();
+        assert!(
+            !outage(&app).is_silent(),
+            "a stream that played a while restarts at once"
+        );
+        assert_eq!(builds(&app), 4);
     }
 
     /// Retries back off from a second to half a minute: a build is a hitch on the main thread.
