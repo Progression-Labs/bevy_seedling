@@ -54,6 +54,18 @@ mod inner {
                 .and_then(NonZeroU32::new)
                 .unwrap_or(DEFAULT_SILENT_RATE)
         }
+
+        fn default_device(config: &RtAudioConfig) -> Option<RtAudioConfig> {
+            let mut default = config.clone();
+            let mut named = false;
+            let stream = &mut default.config;
+            for device in [&mut stream.output_device, &mut stream.input_device] {
+                if let Some(device) = device {
+                    named |= device.device_id.take().is_some();
+                }
+            }
+            named.then_some(default)
+        }
     }
 
     fn poll_stream(mut context: ResMut<AudioContext>, mut commands: Commands) -> Result {
