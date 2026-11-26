@@ -91,19 +91,32 @@ pub(crate) trait StreamBackend: 'static {
     /// event carries the change.
     fn silent_rate(config: &Self::Config) -> NonZeroU32;
 
-    /// `config` on the host's default devices, or `None` when it names no device (it is the
-    /// default already, or the backend has no device to name). A stream that cannot be built as
-    /// configured is built from this before the app goes silent: see [`StreamOutage`].
-    fn default_device(config: &Self::Config) -> Option<Self::Config>;
+    /// The devices a configuration names, which a failure is remembered by: see
+    /// [`StreamOutage`].
+    type Devices: PartialEq + Send + Sync + 'static;
+
+    /// The devices `config` names.
+    fn devices(config: &Self::Config) -> Self::Devices;
+
+    /// `config` with its named devices given up one side at a time, nearest first: the input on
+    /// the default keeping the named output, then everything on the default. Empty when it names
+    /// no device (or the backend has none to name). A stream that cannot be built as configured
+    /// is built from the first of these that builds before the app goes silent.
+    fn fallbacks(config: &Self::Config) -> Vec<Self::Config>;
 }
 
 /// Audio that is silent because its stream could not be started or restarted.
 ///
-/// A stream that cannot be built on the device its configuration names (a device that is there
-/// and gives no configuration, one unplugged under a restart) is built on the host's default
-/// device instead, which is logged once as a warning with the reason
-/// ([`StreamOutage::default_device_reason`]); the named device is tried again at each later
-/// restart. Only when the default cannot be built either is there an outage.
+/// A stream that cannot be built on the devices its configuration names (a device that is there
+/// and gives no configuration, one unplugged under a restart), or that stops within
+/// [`StreamOutage::FIRST_RETRY`] of being built on them (an exclusive device another program
+/// holds), is built on its fallbacks instead ([`StreamBackend::fallbacks`]: a microphone that
+/// will not open gives up the microphone, not the named output), which is logged as a warning
+/// once per reason ([`StreamOutage::default_device_reason`]). The devices given up are remembered:
+/// a restart whose configuration names them again (the microphone opened, a rate changed) goes
+/// straight to the fallbacks rather than paying for a build that fails, and only a
+/// [`RestartAudioStream`] tries them again. Nothing tries them on a timer, since each try drops the
+/// playing stream for a moment. Only when no fallback builds either is there an outage.
 ///
 /// A stream that cannot be built at all (the output device went away, the sound server is down:
 /// "PulseAudio disconnected") leaves the app running without sound rather than failing the
@@ -132,6 +145,18 @@ pub struct StreamOutage {
     built: Option<(Instant, u32)>,
     /// Why the playing stream is on the default device rather than the configured one.
     on_default: Option<String>,
+    /// The last reason warned of, kept through outages so a reason is warned of once.
+    warned: Option<String>,
+}
+
+/// The devices a configuration named that were given up, and why (see [`StreamOutage`]).
+#[derive(Resource)]
+struct GivenUp<D>(Option<(D, String)>);
+
+impl<D> Default for GivenUp<D> {
+    fn default() -> Self {
+        Self(None)
+    }
 }
 
 #[derive(Debug)]
@@ -151,9 +176,9 @@ impl StreamOutage {
         self.outage.is_some()
     }
 
-    /// Why the playing stream is on the host's default device instead of the one its
-    /// configuration names: the error the named device gave. `None` while the configured device
-    /// plays, and while silent.
+    /// Why the playing stream is on the host's default devices instead of those its
+    /// configuration names: the error the named devices gave. `None` while the configured
+    /// devices play, and while silent.
     pub fn default_device_reason(&self) -> Option<&str> {
         self.on_default.as_deref()
     }
@@ -209,12 +234,18 @@ impl StreamOutage {
         if failures > 0 {
             info!("audio stream built after {failures} failed tries; audio is back");
         }
-        match (&self.on_default, &on_default) {
-            (was, Some(reason)) if was.as_ref() != Some(reason) => warn!(
-                "audio device unavailable: {reason}; playing on the default device, and trying \
-                 the configured one again at the next restart"
-            ),
-            (Some(_), None) => info!("the configured audio device opened; audio is back on it"),
+        match (&self.warned, &on_default) {
+            (was, Some(reason)) if was.as_ref() != Some(reason) => {
+                warn!(
+                    "audio device unavailable: {reason}; playing on the default device until a \
+                     RestartAudioStream tries the configured one again"
+                );
+                self.warned = Some(reason.clone());
+            }
+            (Some(_), None) => {
+                info!("the configured audio device opened; audio is back on it");
+                self.warned = None;
+            }
             _ => {}
         }
         self.on_default = on_default;
@@ -240,6 +271,7 @@ pub(crate) fn add_stream_lifecycle<B: StreamBackend>(app: &mut App) {
     use crate::SeedlingSystems;
 
     app.init_resource::<StreamOutage>()
+        .init_resource::<GivenUp<B::Devices>>()
         .configure_sets(Last, SeedlingSystems::Queue.run_if(stream_playing))
         .configure_sets(Last, SeedlingSystems::Flush.run_if(stream_playing))
         .add_systems(
@@ -256,7 +288,7 @@ pub(crate) fn add_stream_lifecycle<B: StreamBackend>(app: &mut App) {
                 .chain()
                 .run_if(resource_changed_without_insert::<AudioStreamConfig<B::Config>>),
         )
-        .add_observer(observe_restart::<B::Config>);
+        .add_observer(observe_restart::<B>);
 }
 
 /// A stream [`build_stream`] put in the store.
@@ -266,38 +298,58 @@ struct Built {
     on_default: Option<String>,
 }
 
-/// Replace the stream in `context`'s store with a newly built one: as configured, else on the
-/// default device ([`StreamBackend::default_device`]), else leave none and say why.
+/// Replace the stream in `context`'s store with a newly built one: as configured (unless
+/// `given_up` holds its devices), else on the first of its fallbacks that builds
+/// ([`StreamBackend::fallbacks`]), else leave none and say why.
 fn build_stream<B: StreamBackend>(
     context: &mut AudioContext,
     config: &AudioStreamConfig<B::Config>,
+    given_up: &mut GivenUp<B::Devices>,
 ) -> Result<Built, String> {
     let config = config.0.clone();
-    context.with_store(move |context, store| {
+    let devices = B::devices(&config);
+    let fallbacks = B::fallbacks(&config);
+    let mut skip = match given_up.0.take() {
+        Some((was, reason)) if was == devices && !fallbacks.is_empty() => Some(reason),
+        _ => None,
+    };
+    let built = context.with_store(move |context, store| {
         // drop it like it's hot
         let _ = store.remove::<B::Stream>();
 
-        let default = B::default_device(&config);
-        let (stream, rate, on_default) = match B::build(context, config) {
-            Ok((stream, rate)) => (stream, rate, None),
-            Err(error) => {
-                let Some(default) = default else {
-                    return Err(error.to_string());
-                };
-                match B::build(context, default) {
-                    Ok((stream, rate)) => (stream, rate, Some(error.to_string())),
-                    Err(default_error) => {
-                        return Err(format!(
-                            "{error}; and on the default device: {default_error}"
-                        ));
-                    }
+        let reason = match skip.take() {
+            Some(reason) => reason,
+            None => match B::build(context, config) {
+                Ok((stream, rate)) => {
+                    store.insert(stream);
+                    return Ok((rate, None));
                 }
-            }
+                Err(error) => error.to_string(),
+            },
         };
-        store.insert(stream);
-
-        Ok(Built { rate, on_default })
-    })
+        let mut errors = Vec::new();
+        for fallback in fallbacks {
+            match B::build(context, fallback) {
+                Ok((stream, rate)) => {
+                    store.insert(stream);
+                    return Ok((rate, Some(reason)));
+                }
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        Err(match errors.is_empty() {
+            true => reason,
+            false => format!("{reason}; and on the default device: {}", errors.join("; ")),
+        })
+    });
+    match built {
+        Ok((rate, on_default)) => {
+            given_up.0 = on_default.clone().map(|reason| (devices, reason));
+            Ok(Built { rate, on_default })
+        }
+        // Nothing built: the next try tries everything again.
+        Err(error) => Err(error),
+    }
 }
 
 /// Start the stream. One that cannot be built still starts the graph, at
@@ -307,9 +359,10 @@ fn start_stream<B: StreamBackend>(
     mut context: ResMut<AudioContext>,
     config: Res<AudioStreamConfig<B::Config>>,
     mut outage: ResMut<StreamOutage>,
+    mut given_up: ResMut<GivenUp<B::Devices>>,
     commands: Commands,
 ) {
-    let rate = match build_stream::<B>(&mut context, &config) {
+    let rate = match build_stream::<B>(&mut context, &config, &mut given_up) {
         Ok(built) => {
             outage.built(built.on_default);
             built.rate
@@ -328,9 +381,10 @@ fn restart_stream<B: StreamBackend>(
     config: Res<AudioStreamConfig<B::Config>>,
     sample_rate: Res<SampleRate>,
     mut outage: ResMut<StreamOutage>,
+    mut given_up: ResMut<GivenUp<B::Devices>>,
     mut commands: Commands,
 ) {
-    match build_stream::<B>(&mut context, &config) {
+    match build_stream::<B>(&mut context, &config, &mut given_up) {
         Ok(built) => {
             outage.built(built.on_default);
             let current_rate = built.rate;
@@ -357,21 +411,31 @@ fn retry_stream<C: Send + Sync + 'static>(
     }
 }
 
-/// A backend asks for a restart when its stream stops. While silent the retry decides when the
-/// stream is built next, and a stream that stops within [`StreamOutage::FIRST_RETRY`] of being
-/// built is one more failure rather than a rebuild this frame.
-fn observe_restart<C: Send + Sync + 'static>(
+/// A backend asks for a restart when its stream stops, and so may anyone to try the configured
+/// devices again. While silent the retry decides when the stream is built next. A stream that
+/// stops within [`StreamOutage::FIRST_RETRY`] of being built on the configured devices gives them
+/// up and is built on the fallbacks at once; one that does on the fallbacks (or with none) is one
+/// more failure rather than a rebuild this frame.
+fn observe_restart<B: StreamBackend>(
     _: On<RestartAudioStream>,
-    mut config: ResMut<AudioStreamConfig<C>>,
+    mut config: ResMut<AudioStreamConfig<B::Config>>,
     mut outage: ResMut<StreamOutage>,
+    mut given_up: ResMut<GivenUp<B::Devices>>,
 ) {
     if outage.is_silent() {
         return;
     }
+    const STOPPED: &str = "the stream stopped within a second of starting";
     if outage.recent_failures().is_some() {
-        outage.failed(&"the stream stopped within a second of starting");
+        if outage.on_default.is_none() && !B::fallbacks(&config.0).is_empty() {
+            given_up.0 = Some((B::devices(&config.0), STOPPED.to_string()));
+            config.set_changed();
+        } else {
+            outage.failed(&STOPPED);
+        }
         return;
     }
+    given_up.0 = None;
     config.set_changed();
 }
 
@@ -383,21 +447,24 @@ mod test {
     use firewheel::{ActivateInfo, processor::FirewheelProcessor};
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     };
 
     /// A backend whose stream builds only while its sound server is up, and on a named device
-    /// only while that device opens too.
+    /// (output or microphone) only while that device opens too.
     struct Flaky;
 
     #[derive(Clone, Default)]
     struct SoundServer(Arc<AtomicBool>);
 
-    /// A stream's configuration: the server, and the device it names (`None`: the default one).
+    /// A stream's configuration: the server, the output device and the microphone it names
+    /// (`None`: the default one), and a count of the builds tried with it.
     #[derive(Clone, Default)]
     struct Output {
         server: SoundServer,
         device: Option<SoundServer>,
+        input: Option<SoundServer>,
+        builds: Arc<AtomicU32>,
     }
 
     const SILENT: NonZeroU32 = NonZeroU32::new(48_000).unwrap();
@@ -414,8 +481,16 @@ mod test {
             context: &mut FirewheelContext,
             output: Output,
         ) -> Result<(FirewheelProcessor, NonZeroU32), &'static str> {
+            output.builds.fetch_add(1, Ordering::Relaxed);
             if !output.server.0.load(Ordering::Relaxed) {
                 return Err("Failed to build audio stream: PulseAudio disconnected");
+            }
+            if output
+                .input
+                .as_ref()
+                .is_some_and(|input| !input.0.load(Ordering::Relaxed))
+            {
+                return Err("Failed to get audio input device config: no config");
             }
             let rate = match &output.device {
                 Some(device) if !device.0.load(Ordering::Relaxed) => {
@@ -440,11 +515,22 @@ mod test {
             SILENT
         }
 
-        fn default_device(output: &Output) -> Option<Output> {
-            output.device.is_some().then(|| Output {
-                server: output.server.clone(),
-                device: None,
-            })
+        type Devices = (bool, bool);
+
+        fn devices(output: &Output) -> (bool, bool) {
+            (output.device.is_some(), output.input.is_some())
+        }
+
+        fn fallbacks(output: &Output) -> Vec<Output> {
+            let mut fallbacks = Vec::new();
+            let mut output = output.clone();
+            if output.input.take().is_some() {
+                fallbacks.push(output.clone());
+            }
+            if output.device.take().is_some() {
+                fallbacks.push(output);
+            }
+            fallbacks
         }
     }
 
@@ -454,7 +540,7 @@ mod test {
     fn app(server: &SoundServer) -> App {
         app_on(Output {
             server: server.clone(),
-            device: None,
+            ..default()
         })
     }
 
@@ -584,16 +670,20 @@ mod test {
         assert_eq!(flushes(&app), flushed);
     }
 
+    fn up() -> SoundServer {
+        SoundServer(Arc::new(AtomicBool::new(true)))
+    }
+
     /// A named device that is there and will not open (the desk's Audio page stepped to an ALSA
     /// device that gives no config) plays on the default device and says why, the named one is
-    /// tried again at each restart, and with the default gone too the app runs silent.
+    /// tried again at each RestartAudioStream, and with the default gone too the app runs silent.
     #[test]
     fn a_device_that_cannot_open_plays_on_the_default() {
-        let up = || SoundServer(Arc::new(AtomicBool::new(true)));
         let (server, device) = (up(), SoundServer::default());
         let mut app = app_on(Output {
             server: server.clone(),
             device: Some(device.clone()),
+            ..default()
         });
         let reason = |app: &App| outage(app).default_device_reason().map(str::to_owned);
         let restart = |app: &mut App| {
@@ -634,6 +724,89 @@ mod test {
         assert!(!outage(&app).is_silent(), "the retry built the default");
         assert_eq!(rate(&app), BUILT);
         assert!(reason(&app).is_some());
+    }
+
+    /// A configuration that names the devices given up again (the microphone opened, push to
+    /// talk) goes straight to the default rather than paying for a build that fails each time.
+    #[test]
+    fn a_device_given_up_is_not_built_again_until_asked() {
+        let builds = Arc::new(AtomicU32::new(0));
+        let mut app = app_on(Output {
+            server: up(),
+            device: Some(SoundServer::default()),
+            builds: builds.clone(),
+            ..default()
+        });
+        app.update();
+        assert_eq!(builds.load(Ordering::Relaxed), 2, "the named device, then the default");
+
+        for _ in 0..3 {
+            age_stream(&mut app);
+            app.world_mut()
+                .resource_mut::<AudioStreamConfig<Output>>()
+                .set_changed();
+            app.update();
+        }
+        assert_eq!(builds.load(Ordering::Relaxed), 5, "one build each, on the default");
+        assert!(outage(&app).default_device_reason().is_some());
+
+        age_stream(&mut app);
+        app.world_mut().trigger(RestartAudioStream);
+        app.update();
+        assert_eq!(builds.load(Ordering::Relaxed), 7, "asked: the named device again");
+    }
+
+    /// A named microphone that will not open fails the whole stream; giving it up keeps the
+    /// named output rather than the default's.
+    #[test]
+    fn a_microphone_that_cannot_open_keeps_the_named_output() {
+        let mut app = app_on(Output {
+            server: up(),
+            device: Some(up()),
+            input: Some(SoundServer::default()),
+            ..default()
+        });
+        app.update();
+        assert!(!outage(&app).is_silent());
+        assert_eq!(rate(&app), DEVICE, "still on the named output");
+        assert_eq!(
+            outage(&app).default_device_reason(),
+            Some("Failed to get audio input device config: no config")
+        );
+    }
+
+    /// A named device that builds and stops at once (an exclusive device another program holds)
+    /// is given up for the default at once, not retried on a backoff in silence.
+    #[test]
+    fn a_named_device_that_stops_as_it_starts_falls_back() {
+        let mut app = app_on(Output {
+            server: up(),
+            device: Some(up()),
+            ..default()
+        });
+        app.update();
+        assert_eq!(rate(&app), DEVICE);
+
+        app.world_mut().trigger(RestartAudioStream);
+        app.update();
+        assert!(!outage(&app).is_silent(), "on the default, not silent");
+        assert_eq!(rate(&app), BUILT);
+        assert_eq!(
+            outage(&app).default_device_reason(),
+            Some("the stream stopped within a second of starting")
+        );
+
+        app.world_mut().trigger(RestartAudioStream);
+        app.update();
+        assert_eq!(outage(&app).failures(), 1, "the default stopping too is an outage");
+        retry_now(&mut app);
+        app.update();
+        assert_eq!(rate(&app), BUILT, "the retry stays off the device given up");
+        assert_eq!(
+            outage(&app).warned.as_deref(),
+            Some("the stream stopped within a second of starting"),
+            "the reason is remembered through the outage, so it is not warned again"
+        );
     }
 
     /// A stream that builds and stops at once (a device that fails as it opens) backs off like

@@ -66,20 +66,31 @@ impl StreamBackend for CpalBackend {
             .unwrap_or(DEFAULT_SILENT_RATE)
     }
 
-    fn default_device(config: &CpalConfig) -> Option<CpalConfig> {
-        let named = config.output.device_id.is_some()
-            || config
-                .input
-                .as_ref()
-                .is_some_and(|input| input.device_id.is_some());
-        named.then(|| {
-            let mut config = config.clone();
-            config.output.device_id = None;
-            if let Some(input) = &mut config.input {
-                input.device_id = None;
-            }
-            config
-        })
+    /// The output's device and, while there is an input, its device.
+    type Devices = (Option<DeviceId>, Option<Option<DeviceId>>);
+
+    fn devices(config: &CpalConfig) -> Self::Devices {
+        (
+            config.output.device_id.clone(),
+            config.input.as_ref().map(|input| input.device_id.clone()),
+        )
+    }
+
+    /// A named microphone that will not open fails the whole stream (firewheel-cpal asks it for
+    /// its config whatever `fail_on_no_input` says), so it is given up first, keeping the named
+    /// output.
+    fn fallbacks(config: &CpalConfig) -> Vec<CpalConfig> {
+        let mut fallbacks = Vec::new();
+        let mut config = config.clone();
+        if let Some(input) = &mut config.input
+            && input.device_id.take().is_some()
+        {
+            fallbacks.push(config.clone());
+        }
+        if config.output.device_id.take().is_some() {
+            fallbacks.push(config);
+        }
+        fallbacks
     }
 }
 

@@ -57,8 +57,12 @@ mod inner {
         }
 
         /// The page's audio context has one output and names no device.
-        fn default_device(_: &WebAudioConfig) -> Option<WebAudioConfig> {
-            None
+        type Devices = ();
+
+        fn devices(_: &WebAudioConfig) {}
+
+        fn fallbacks(_: &WebAudioConfig) -> Vec<WebAudioConfig> {
+            Vec::new()
         }
     }
 

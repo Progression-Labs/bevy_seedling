@@ -20,7 +20,7 @@ pub use firewheel::rtaudio::*;
 mod inner {
     use super::*;
     use bevy_log::{error, warn};
-    use firewheel::rtaudio::rtaudio::RtAudioErrorType;
+    use firewheel::rtaudio::rtaudio::{DeviceID, DeviceParams, RtAudioErrorType};
     use std::num::NonZeroU32;
 
     use crate::{SeedlingSystems, context::AudioContext, platform::*};
@@ -55,17 +55,31 @@ mod inner {
                 .unwrap_or(DEFAULT_SILENT_RATE)
         }
 
-        fn default_device(config: &RtAudioConfig) -> Option<RtAudioConfig> {
-            let mut default = config.clone();
-            let mut named = false;
-            let stream = &mut default.config;
-            for device in [&mut stream.output_device, &mut stream.input_device]
-                .into_iter()
-                .flatten()
+        /// The output's device and the input's.
+        type Devices = (Option<DeviceID>, Option<DeviceID>);
+
+        fn devices(config: &RtAudioConfig) -> Self::Devices {
+            let id = |device: &Option<DeviceParams>| {
+                device.as_ref().and_then(|device| device.device_id.clone())
+            };
+            (id(&config.config.output_device), id(&config.config.input_device))
+        }
+
+        /// The input given up first, keeping the named output; then the output.
+        fn fallbacks(config: &RtAudioConfig) -> Vec<RtAudioConfig> {
+            let mut fallbacks = Vec::new();
+            let mut config = config.clone();
+            if let Some(input) = &mut config.config.input_device
+                && input.device_id.take().is_some()
             {
-                named |= device.device_id.take().is_some();
+                fallbacks.push(config.clone());
             }
-            named.then_some(default)
+            if let Some(output) = &mut config.config.output_device
+                && output.device_id.take().is_some()
+            {
+                fallbacks.push(config);
+            }
+            fallbacks
         }
     }
 
