@@ -738,7 +738,11 @@ mod test {
             ..default()
         });
         app.update();
-        assert_eq!(builds.load(Ordering::Relaxed), 2, "the named device, then the default");
+        assert_eq!(
+            builds.load(Ordering::Relaxed),
+            2,
+            "the named device, then the default"
+        );
 
         for _ in 0..3 {
             age_stream(&mut app);
@@ -747,13 +751,21 @@ mod test {
                 .set_changed();
             app.update();
         }
-        assert_eq!(builds.load(Ordering::Relaxed), 5, "one build each, on the default");
+        assert_eq!(
+            builds.load(Ordering::Relaxed),
+            5,
+            "one build each, on the default"
+        );
         assert!(outage(&app).default_device_reason().is_some());
 
         age_stream(&mut app);
         app.world_mut().trigger(RestartAudioStream);
         app.update();
-        assert_eq!(builds.load(Ordering::Relaxed), 7, "asked: the named device again");
+        assert_eq!(
+            builds.load(Ordering::Relaxed),
+            7,
+            "asked: the named device again"
+        );
     }
 
     /// A named microphone that will not open fails the whole stream; giving it up keeps the
@@ -798,7 +810,11 @@ mod test {
 
         app.world_mut().trigger(RestartAudioStream);
         app.update();
-        assert_eq!(outage(&app).failures(), 1, "the default stopping too is an outage");
+        assert_eq!(
+            outage(&app).failures(),
+            1,
+            "the default stopping too is an outage"
+        );
         retry_now(&mut app);
         app.update();
         assert_eq!(rate(&app), BUILT, "the retry stays off the device given up");

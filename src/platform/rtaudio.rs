@@ -62,7 +62,10 @@ mod inner {
             let id = |device: &Option<DeviceParams>| {
                 device.as_ref().and_then(|device| device.device_id.clone())
             };
-            (id(&config.config.output_device), id(&config.config.input_device))
+            (
+                id(&config.config.output_device),
+                id(&config.config.input_device),
+            )
         }
 
         /// The input given up first, keeping the named output; then the output.

@@ -353,7 +353,9 @@ pub(super) fn assign_work(
 
         // otherwise, sort the available samplers
         let mut sampler_scores = Vec::new();
-        for (sampler_entity, params, _ev, state, assignment) in nodes.iter_many(samplers.iter()).flatten() {
+        for (sampler_entity, params, _ev, state, assignment) in
+            nodes.iter_many(samplers.iter()).flatten()
+        {
             let raw_score = calculate_raw_score(&state.0, params);
             let has_assignment = assignment.is_some();
 
