@@ -65,6 +65,22 @@ impl StreamBackend for CpalBackend {
             .and_then(NonZeroU32::new)
             .unwrap_or(DEFAULT_SILENT_RATE)
     }
+
+    fn default_device(config: &CpalConfig) -> Option<CpalConfig> {
+        let named = config.output.device_id.is_some()
+            || config
+                .input
+                .as_ref()
+                .is_some_and(|input| input.device_id.is_some());
+        named.then(|| {
+            let mut config = config.clone();
+            config.output.device_id = None;
+            if let Some(input) = &mut config.input {
+                input.device_id = None;
+            }
+            config
+        })
+    }
 }
 
 fn poll_stream(mut context: ResMut<AudioContext>, mut commands: Commands) -> Result {

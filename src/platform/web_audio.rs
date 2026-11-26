@@ -55,6 +55,11 @@ mod inner {
         fn silent_rate(config: &WebAudioConfig) -> NonZeroU32 {
             config.sample_rate.unwrap_or(DEFAULT_SILENT_RATE)
         }
+
+        /// The page's audio context has one output and names no device.
+        fn default_device(_: &WebAudioConfig) -> Option<WebAudioConfig> {
+            None
+        }
     }
 
     fn poll_stream(mut context: ResMut<AudioContext>, mut commands: Commands) {

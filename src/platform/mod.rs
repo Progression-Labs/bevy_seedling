@@ -90,11 +90,22 @@ pub(crate) trait StreamBackend: 'static {
     /// if there is one. The stream that is eventually built says its own rate, and the restart
     /// event carries the change.
     fn silent_rate(config: &Self::Config) -> NonZeroU32;
+
+    /// `config` on the host's default devices, or `None` when it names no device (it is the
+    /// default already, or the backend has no device to name). A stream that cannot be built as
+    /// configured is built from this before the app goes silent: see [`StreamOutage`].
+    fn default_device(config: &Self::Config) -> Option<Self::Config>;
 }
 
 /// Audio that is silent because its stream could not be started or restarted.
 ///
-/// A stream that cannot be built (the output device went away, the sound server is down:
+/// A stream that cannot be built on the device its configuration names (a device that is there
+/// and gives no configuration, one unplugged under a restart) is built on the host's default
+/// device instead, which is logged once as a warning with the reason
+/// ([`StreamOutage::default_device_reason`]); the named device is tried again at each later
+/// restart. Only when the default cannot be built either is there an outage.
+///
+/// A stream that cannot be built at all (the output device went away, the sound server is down:
 /// "PulseAudio disconnected") leaves the app running without sound rather than failing the
 /// system that built it, which Bevy's default error handler turns into a panic. The failure is
 /// logged once as a warning, later failures at debug (a backend may log its own attempt: cpal's
@@ -119,6 +130,8 @@ pub struct StreamOutage {
     outage: Option<Outage>,
     /// When the playing stream was built, and how many failures came before it.
     built: Option<(Instant, u32)>,
+    /// Why the playing stream is on the default device rather than the configured one.
+    on_default: Option<String>,
 }
 
 #[derive(Debug)]
@@ -136,6 +149,13 @@ impl StreamOutage {
     /// Whether audio is silent for want of a stream.
     pub fn is_silent(&self) -> bool {
         self.outage.is_some()
+    }
+
+    /// Why the playing stream is on the host's default device instead of the one its
+    /// configuration names: the error the named device gave. `None` while the configured device
+    /// plays, and while silent.
+    pub fn default_device_reason(&self) -> Option<&str> {
+        self.on_default.as_deref()
     }
 
     /// How many failures in a row the outage has seen (0 while a stream plays).
@@ -179,13 +199,25 @@ impl StreamOutage {
             retry_at: Instant::now() + wait,
         });
         self.built = None;
+        self.on_default = None;
     }
 
-    fn built(&mut self) {
+    /// A stream was built: on the configured device, or (`on_default`, the configured device's
+    /// error) on the default one.
+    fn built(&mut self, on_default: Option<String>) {
         let failures = self.outage.take().map_or(0, |outage| outage.failures);
         if failures > 0 {
             info!("audio stream built after {failures} failed tries; audio is back");
         }
+        match (&self.on_default, &on_default) {
+            (was, Some(reason)) if was.as_ref() != Some(reason) => warn!(
+                "audio device unavailable: {reason}; playing on the default device, and trying \
+                 the configured one again at the next restart"
+            ),
+            (Some(_), None) => info!("the configured audio device opened; audio is back on it"),
+            _ => {}
+        }
+        self.on_default = on_default;
         self.built = Some((Instant::now(), failures));
     }
 
@@ -227,20 +259,44 @@ pub(crate) fn add_stream_lifecycle<B: StreamBackend>(app: &mut App) {
         .add_observer(observe_restart::<B::Config>);
 }
 
-/// Replace the stream in `context`'s store with a newly built one, or leave none.
+/// A stream [`build_stream`] put in the store.
+struct Built {
+    rate: NonZeroU32,
+    /// The configured device's error, when the stream is on the default device instead.
+    on_default: Option<String>,
+}
+
+/// Replace the stream in `context`'s store with a newly built one: as configured, else on the
+/// default device ([`StreamBackend::default_device`]), else leave none and say why.
 fn build_stream<B: StreamBackend>(
     context: &mut AudioContext,
     config: &AudioStreamConfig<B::Config>,
-) -> Result<NonZeroU32, B::Error> {
+) -> Result<Built, String> {
     let config = config.0.clone();
     context.with_store(move |context, store| {
         // drop it like it's hot
         let _ = store.remove::<B::Stream>();
 
-        let (stream, rate) = B::build(context, config)?;
+        let default = B::default_device(&config);
+        let (stream, rate, on_default) = match B::build(context, config) {
+            Ok((stream, rate)) => (stream, rate, None),
+            Err(error) => {
+                let Some(default) = default else {
+                    return Err(error.to_string());
+                };
+                match B::build(context, default) {
+                    Ok((stream, rate)) => (stream, rate, Some(error.to_string())),
+                    Err(default_error) => {
+                        return Err(format!(
+                            "{error}; and on the default device: {default_error}"
+                        ));
+                    }
+                }
+            }
+        };
         store.insert(stream);
 
-        Ok(rate)
+        Ok(Built { rate, on_default })
     })
 }
 
@@ -254,9 +310,9 @@ fn start_stream<B: StreamBackend>(
     commands: Commands,
 ) {
     let rate = match build_stream::<B>(&mut context, &config) {
-        Ok(rate) => {
-            outage.built();
-            rate
+        Ok(built) => {
+            outage.built(built.on_default);
+            built.rate
         }
         Err(error) => {
             outage.failed(&error);
@@ -275,8 +331,9 @@ fn restart_stream<B: StreamBackend>(
     mut commands: Commands,
 ) {
     match build_stream::<B>(&mut context, &config) {
-        Ok(current_rate) => {
-            outage.built();
+        Ok(built) => {
+            outage.built(built.on_default);
+            let current_rate = built.rate;
 
             let previous_rate = sample_rate.get();
             sample_rate.set(current_rate);
@@ -329,41 +386,65 @@ mod test {
         atomic::{AtomicBool, Ordering},
     };
 
-    /// A backend whose stream builds only while its sound server is up.
+    /// A backend whose stream builds only while its sound server is up, and on a named device
+    /// only while that device opens too.
     struct Flaky;
 
     #[derive(Clone, Default)]
     struct SoundServer(Arc<AtomicBool>);
 
+    /// A stream's configuration: the server, and the device it names (`None`: the default one).
+    #[derive(Clone, Default)]
+    struct Output {
+        server: SoundServer,
+        device: Option<SoundServer>,
+    }
+
     const SILENT: NonZeroU32 = NonZeroU32::new(48_000).unwrap();
     const BUILT: NonZeroU32 = NonZeroU32::new(44_100).unwrap();
+    /// The named device's rate.
+    const DEVICE: NonZeroU32 = NonZeroU32::new(96_000).unwrap();
 
     impl StreamBackend for Flaky {
-        type Config = SoundServer;
+        type Config = Output;
         type Stream = FirewheelProcessor;
         type Error = &'static str;
 
         fn build(
             context: &mut FirewheelContext,
-            server: SoundServer,
+            output: Output,
         ) -> Result<(FirewheelProcessor, NonZeroU32), &'static str> {
-            if !server.0.load(Ordering::Relaxed) {
+            if !output.server.0.load(Ordering::Relaxed) {
                 return Err("Failed to build audio stream: PulseAudio disconnected");
             }
+            let rate = match &output.device {
+                Some(device) if !device.0.load(Ordering::Relaxed) => {
+                    return Err("Failed to get audio device config: no config");
+                }
+                Some(_) => DEVICE,
+                None => BUILT,
+            };
             let processor = context
                 .activate(ActivateInfo {
-                    sample_rate: BUILT,
+                    sample_rate: rate,
                     max_block_frames: NonZeroU32::new(128).unwrap(),
                     num_stream_in_channels: 2,
                     num_stream_out_channels: 2,
                     input_to_output_latency_seconds: 0.0,
                 })
                 .unwrap();
-            Ok((processor, BUILT))
+            Ok((processor, rate))
         }
 
-        fn silent_rate(_: &SoundServer) -> NonZeroU32 {
+        fn silent_rate(_: &Output) -> NonZeroU32 {
             SILENT
+        }
+
+        fn default_device(output: &Output) -> Option<Output> {
+            output.device.is_some().then(|| Output {
+                server: output.server.clone(),
+                device: None,
+            })
         }
     }
 
@@ -371,6 +452,13 @@ mod test {
     struct Restarts(Vec<(NonZeroU32, NonZeroU32)>);
 
     fn app(server: &SoundServer) -> App {
+        app_on(Output {
+            server: server.clone(),
+            device: None,
+        })
+    }
+
+    fn app_on(output: Output) -> App {
         let mut app = App::new();
         app.add_plugins((
             MinimalPlugins,
@@ -379,7 +467,7 @@ mod test {
             TransformPlugin,
         ))
         .insert_resource(AudioGraphTemplate::Empty)
-        .insert_resource(AudioStreamConfig(server.clone()))
+        .insert_resource(AudioStreamConfig(output))
         .init_resource::<Restarts>()
         .add_observer(
             |restart: On<StreamRestartEvent>, mut restarts: ResMut<Restarts>| {
@@ -494,6 +582,58 @@ mod test {
             app.update();
         }
         assert_eq!(flushes(&app), flushed);
+    }
+
+    /// A named device that is there and will not open (the desk's Audio page stepped to an ALSA
+    /// device that gives no config) plays on the default device and says why, the named one is
+    /// tried again at each restart, and with the default gone too the app runs silent.
+    #[test]
+    fn a_device_that_cannot_open_plays_on_the_default() {
+        let up = || SoundServer(Arc::new(AtomicBool::new(true)));
+        let (server, device) = (up(), SoundServer::default());
+        let mut app = app_on(Output {
+            server: server.clone(),
+            device: Some(device.clone()),
+        });
+        let reason = |app: &App| outage(app).default_device_reason().map(str::to_owned);
+        let restart = |app: &mut App| {
+            age_stream(app);
+            app.world_mut().trigger(RestartAudioStream);
+            app.update();
+        };
+
+        app.update();
+        assert!(!outage(&app).is_silent(), "the default device plays");
+        assert_eq!(rate(&app), BUILT);
+        assert_eq!(
+            reason(&app).as_deref(),
+            Some("Failed to get audio device config: no config")
+        );
+
+        restart(&mut app);
+        assert!(!outage(&app).is_silent(), "still on the default");
+        assert_eq!(rate(&app), BUILT);
+        assert!(reason(&app).is_some());
+
+        device.0.store(true, Ordering::Relaxed);
+        restart(&mut app);
+        assert_eq!(rate(&app), DEVICE, "the named device opens at a restart");
+        assert_eq!(reason(&app), None);
+
+        // The named device and the default both gone under a restart: silent, not a panic.
+        device.0.store(false, Ordering::Relaxed);
+        server.0.store(false, Ordering::Relaxed);
+        restart(&mut app);
+        assert_eq!(outage(&app).failures(), 1);
+        assert_eq!(reason(&app), None, "nothing plays");
+        assert_eq!(rate(&app), DEVICE, "the rate stays the last stream's");
+
+        server.0.store(true, Ordering::Relaxed);
+        retry_now(&mut app);
+        app.update();
+        assert!(!outage(&app).is_silent(), "the retry built the default");
+        assert_eq!(rate(&app), BUILT);
+        assert!(reason(&app).is_some());
     }
 
     /// A stream that builds and stops at once (a device that fails as it opens) backs off like
