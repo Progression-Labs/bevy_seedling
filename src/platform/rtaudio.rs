@@ -35,16 +35,30 @@ mod inner {
 
     impl StreamBackend for RtAudioBackend {
         type Config = RtAudioConfig;
+        /// RtAudio's stream stays on the thread that made it, so it is opened as it starts, on
+        /// the context's: a frame waits for it.
+        type Opened = RtAudioConfig;
         type Stream = RtAudioStream;
+        type Closing = ();
         type Error = StartStreamError;
+        /// `None`: the default one.
+        type Device = Option<DeviceID>;
 
-        fn build(
+        fn open(config: RtAudioConfig) -> Result<RtAudioConfig, StartStreamError> {
+            Ok(config)
+        }
+
+        fn start(
             context: &mut firewheel::FirewheelContext,
             config: RtAudioConfig,
         ) -> Result<(RtAudioStream, NonZeroU32), StartStreamError> {
             let stream = RtAudioStream::new(context, config)?;
             let sample_rate = stream_sample_rate(&stream);
             Ok((stream, sample_rate))
+        }
+
+        fn close(stream: RtAudioStream) {
+            drop(stream);
         }
 
         fn silent_rate(config: &RtAudioConfig) -> NonZeroU32 {
@@ -55,34 +69,47 @@ mod inner {
                 .unwrap_or(DEFAULT_SILENT_RATE)
         }
 
-        /// The output's device and the input's.
-        type Devices = (Option<DeviceID>, Option<DeviceID>);
-
-        fn devices(config: &RtAudioConfig) -> Self::Devices {
-            let id = |device: &Option<DeviceParams>| {
-                device.as_ref().and_then(|device| device.device_id.clone())
-            };
-            (
-                id(&config.config.output_device),
-                id(&config.config.input_device),
-            )
+        fn device(config: &RtAudioConfig, side: Side) -> Option<Option<DeviceID>> {
+            let id = |device: &DeviceParams| device.device_id.clone();
+            match side {
+                Side::Output => Some(config.config.output_device.as_ref().and_then(id)),
+                Side::Input => config.config.input_device.as_ref().map(id),
+            }
         }
 
-        /// The input given up first, keeping the named output; then the output.
-        fn fallbacks(config: &RtAudioConfig) -> Vec<RtAudioConfig> {
-            let mut fallbacks = Vec::new();
+        /// RtAudio opens both sides as one and does not say which would not: the named input
+        /// goes first, then the named output, then the default input.
+        fn side(_: &StartStreamError, config: &RtAudioConfig) -> Option<Side> {
+            let named = |side| Self::device(config, side).flatten().is_some();
+            if named(Side::Input) {
+                Some(Side::Input)
+            } else if named(Side::Output) {
+                Some(Side::Output)
+            } else {
+                config.config.input_device.as_ref().map(|_| Side::Input)
+            }
+        }
+
+        fn without(config: &RtAudioConfig, side: Side) -> Option<RtAudioConfig> {
             let mut config = config.clone();
-            if let Some(input) = &mut config.config.input_device
-                && input.device_id.take().is_some()
-            {
-                fallbacks.push(config.clone());
+            match side {
+                Side::Output => {
+                    config.config.output_device.as_mut()?.device_id.take()?;
+                }
+                Side::Input => {
+                    if config
+                        .config
+                        .input_device
+                        .as_mut()?
+                        .device_id
+                        .take()
+                        .is_none()
+                    {
+                        config.config.input_device = None;
+                    }
+                }
             }
-            if let Some(output) = &mut config.config.output_device
-                && output.device_id.take().is_some()
-            {
-                fallbacks.push(config);
-            }
-            fallbacks
+            Some(config)
         }
     }
 

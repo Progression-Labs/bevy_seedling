@@ -46,16 +46,33 @@ struct CpalBackend;
 
 impl StreamBackend for CpalBackend {
     type Config = CpalConfig;
+    type Opened = cpal::OpenCpalStream;
     type Stream = cpal::CpalStream;
+    type Closing = cpal::CpalStream;
     type Error = StartStreamError;
+    /// `None`: the default one.
+    type Device = Option<DeviceId>;
 
-    fn build(
+    fn open(mut config: CpalConfig) -> Result<cpal::OpenCpalStream, StartStreamError> {
+        // Without this firewheel-cpal goes on with no input and says so in the log alone; the
+        // choice of what to do about it is the lifecycle's.
+        if let Some(input) = &mut config.input {
+            input.fail_on_no_input = true;
+        }
+        cpal::OpenCpalStream::open(config)
+    }
+
+    fn start(
         context: &mut FirewheelContext,
-        config: CpalConfig,
+        opened: cpal::OpenCpalStream,
     ) -> Result<(cpal::CpalStream, NonZeroU32), StartStreamError> {
-        let stream = cpal::CpalStream::new(context, config)?;
+        let stream = opened.activate(context)?;
         let sample_rate = stream.info().sample_rate;
         Ok((stream, sample_rate))
+    }
+
+    fn close(stream: cpal::CpalStream) -> cpal::CpalStream {
+        stream
     }
 
     fn silent_rate(config: &CpalConfig) -> NonZeroU32 {
@@ -66,32 +83,49 @@ impl StreamBackend for CpalBackend {
             .unwrap_or(DEFAULT_SILENT_RATE)
     }
 
-    /// The output's device and, while there is an input, its device.
-    type Devices = (Option<DeviceId>, Option<Option<DeviceId>>);
-
-    fn devices(config: &CpalConfig) -> Self::Devices {
-        (
-            config.output.device_id.clone(),
-            config.input.as_ref().map(|input| input.device_id.clone()),
-        )
+    fn device(config: &CpalConfig, side: Side) -> Option<Option<DeviceId>> {
+        match side {
+            Side::Output => Some(config.output.device_id.clone()),
+            Side::Input => config.input.as_ref().map(|input| input.device_id.clone()),
+        }
     }
 
-    /// A named microphone that will not open fails the whole stream (firewheel-cpal asks it for
-    /// its config whatever `fail_on_no_input` says), so it is given up first, keeping the named
-    /// output.
-    fn fallbacks(config: &CpalConfig) -> Vec<CpalConfig> {
-        let mut fallbacks = Vec::new();
+    fn side(error: &StartStreamError, _: &CpalConfig) -> Option<Side> {
+        match error {
+            StartStreamError::Input { .. } => Some(Side::Input),
+            // The context's, not a device's.
+            StartStreamError::AlreadyActive | StartStreamError::GraphCompileError(_) => None,
+            _ => Some(Side::Output),
+        }
+    }
+
+    fn without(config: &CpalConfig, side: Side) -> Option<CpalConfig> {
         let mut config = config.clone();
-        if let Some(input) = &mut config.input
-            && input.device_id.take().is_some()
-        {
-            fallbacks.push(config.clone());
+        match side {
+            Side::Output => {
+                config.output.device_id.take()?;
+            }
+            Side::Input => {
+                let input = config.input.as_mut()?;
+                let named = input.device_id.take();
+                // The default may be the very device that will not open.
+                if named.is_none() || named == default_input(input.host) {
+                    config.input = None;
+                }
+            }
         }
-        if config.output.device_id.take().is_some() {
-            fallbacks.push(config);
-        }
-        fallbacks
+        Some(config)
     }
+}
+
+/// The device the default input opens now.
+fn default_input(host: Option<HostId>) -> Option<DeviceId> {
+    use cpal::cpal::traits::{DeviceTrait, HostTrait};
+
+    let host = host
+        .and_then(|host| cpal::cpal::host_from_id(host).ok())
+        .unwrap_or_else(cpal::cpal::default_host);
+    host.default_input_device()?.id().ok()
 }
 
 fn poll_stream(mut context: ResMut<AudioContext>, mut commands: Commands) -> Result {

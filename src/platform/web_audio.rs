@@ -40,10 +40,19 @@ mod inner {
 
     impl StreamBackend for WebAudio {
         type Config = WebAudioConfig;
+        /// The page has one thread, and its audio context does not wait.
+        type Opened = WebAudioConfig;
         type Stream = WebAudioBackend;
+        type Closing = ();
         type Error = WebAudioStartError;
+        /// The page's audio context has one output and names no device.
+        type Device = ();
 
-        fn build(
+        fn open(config: WebAudioConfig) -> Result<WebAudioConfig, WebAudioStartError> {
+            Ok(config)
+        }
+
+        fn start(
             context: &mut firewheel::FirewheelContext,
             config: WebAudioConfig,
         ) -> Result<(WebAudioBackend, NonZeroU32), WebAudioStartError> {
@@ -52,17 +61,24 @@ mod inner {
             Ok((stream, sample_rate))
         }
 
+        fn close(stream: WebAudioBackend) {
+            drop(stream);
+        }
+
         fn silent_rate(config: &WebAudioConfig) -> NonZeroU32 {
             config.sample_rate.unwrap_or(DEFAULT_SILENT_RATE)
         }
 
-        /// The page's audio context has one output and names no device.
-        type Devices = ();
+        fn device(_: &WebAudioConfig, side: Side) -> Option<()> {
+            (side == Side::Output).then_some(())
+        }
 
-        fn devices(_: &WebAudioConfig) {}
+        fn side(_: &WebAudioStartError, _: &WebAudioConfig) -> Option<Side> {
+            None
+        }
 
-        fn fallbacks(_: &WebAudioConfig) -> Vec<WebAudioConfig> {
-            Vec::new()
+        fn without(_: &WebAudioConfig, _: Side) -> Option<WebAudioConfig> {
+            None
         }
     }
 
