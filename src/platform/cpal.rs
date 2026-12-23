@@ -119,6 +119,16 @@ impl StreamBackend for CpalBackend {
         Some(config)
     }
 
+    fn unanswered(error: &StartStreamError) -> bool {
+        match error {
+            StartStreamError::NotAnswering(_) => true,
+            StartStreamError::Input { error, .. } | StartStreamError::Output { error, .. } => {
+                Self::unanswered(error)
+            }
+            _ => false,
+        }
+    }
+
     fn retry_unanswered() {
         cpal::retry_unanswered();
     }
