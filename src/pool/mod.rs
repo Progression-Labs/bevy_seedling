@@ -8,7 +8,7 @@ use crate::{
     node::{AudioState, DiffTimestamp, EffectId, FirewheelNode, RegisterNode},
     pool::label::PoolLabelContainer,
     prelude::{AudioEvents, PoolLabel},
-    sample::{OnComplete, PlaybackSettings, QueuedSample, SamplePlayer},
+    sample::{AudioSample, OnComplete, PlaybackSettings, QueuedSample, SamplePlayer},
     time::{Audio, AudioTime},
 };
 use bevy_app::prelude::*;
@@ -67,6 +67,7 @@ impl Plugin for SamplePoolPlugin {
             .add_observer(remove_finished)
             .add_observer(generate_snapshots)
             .add_observer(apply_snapshots)
+            .add_systems(PreUpdate, reload_stale)
             .add_observer(Sampler::observe_discard)
             .add_plugins(dynamic::DynamicPlugin);
     }
@@ -457,11 +458,50 @@ fn generate_snapshots(
     }
 }
 
+/// The samples as the stream can play them.
+///
+/// Samples are resampled to the stream's rate as they load, and one that was loading while the
+/// rate changed comes out at the old one: it would play at the wrong pitch. It counts as not
+/// loaded, and [`reload_stale`] loads it again.
+#[derive(bevy_ecs::system::SystemParam)]
+struct Playable<'w> {
+    assets: Res<'w, Assets<AudioSample>>,
+    server: Res<'w, AssetServer>,
+    rate: Option<Res<'w, SampleRate>>,
+}
+
+impl Playable<'_> {
+    fn get(&self, sample: &Handle<AudioSample>) -> Option<&AudioSample> {
+        self.assets.get(sample).filter(|_| !self.stale(sample.id()))
+    }
+
+    /// Whether the sample is at another rate than the stream's and can be loaded again.
+    fn stale(&self, id: AssetId<AudioSample>) -> bool {
+        let at = self.assets.get(id).and_then(|s| s.get().sample_rate());
+        let (Some(at), Some(rate)) = (at, &self.rate) else {
+            return false;
+        };
+        at != rate.get() && self.server.get_path(id).is_some()
+    }
+}
+
+/// Load again what loaded at a rate the stream no longer has.
+fn reload_stale(mut events: MessageReader<AssetEvent<AudioSample>>, samples: Playable) {
+    for event in events.read() {
+        if let AssetEvent::Added { id } | AssetEvent::Modified { id } = event
+            && samples.stale(*id)
+            && let Some(path) = samples.server.get_path(*id)
+        {
+            samples.server.reload(path.into_owned());
+        }
+    }
+}
+
 fn apply_snapshots(
     trigger: On<StreamRestartEvent>,
     mut sample_players: Query<(
         Entity,
-        &SamplerSnapshot,
+        Option<&SamplerSnapshot>,
         &SamplePlayer,
         &mut PlaybackSettings,
         Has<QueuedSample>,
@@ -497,8 +537,12 @@ fn apply_snapshots(
                 assets.remove(&new_player.sample);
             }
 
-            settings.play();
-            settings.play_from = PlayFrom::Seconds(snapshot.playhead);
+            // Without a snapshot it was queued while there was no stream: nothing of it was
+            // heard, and it starts as it was asked to.
+            if let Some(snapshot) = snapshot {
+                settings.play();
+                settings.play_from = PlayFrom::Seconds(snapshot.playhead);
+            }
 
             commands.insert(new_player).remove::<Sampler>();
         }
@@ -943,6 +987,52 @@ mod test {
             halved.abs_diff(at_48k / 2) <= 2,
             "{at_48k} frames at {previous_rate} Hz, {halved} at {current_rate} Hz"
         );
+    }
+
+    /// A sample that was loading while the rate changed comes out at the old one: nothing plays
+    /// it like that, and it is loaded again.
+    #[test]
+    fn a_sample_that_loads_at_a_rate_gone_since_is_not_played() {
+        use crate::context::SampleRate;
+        use core::num::NonZeroU32;
+
+        let mut app = prepare_app(|mut commands: Commands| {
+            commands.spawn(SamplerPool(TestPool));
+        });
+        let handle = run(&mut app, |server: Res<AssetServer>| {
+            server.load::<AudioSample>("caw.ogg")
+        });
+        let at = |app: &App| {
+            let samples = app.world().resource::<Assets<AudioSample>>();
+            samples.get(&handle).and_then(|s| s.get().sample_rate())
+        };
+        let until = |app: &mut App, what: &str, done: &dyn Fn(&App) -> bool| {
+            let start = Instant::now();
+            while !done(app) {
+                assert!(start.elapsed().as_secs() < 10, "never: {what}");
+                app.update();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        until(&mut app, "it loads", &|app| at(app).is_some());
+        let old = at(&app).unwrap();
+        let new = NonZeroU32::new(old.get() / 2).unwrap();
+        app.world().resource::<SampleRate>().set(new);
+
+        // The load that was under way ends now.
+        let mut samples = app.world_mut().resource_mut::<Assets<AudioSample>>();
+        let late = samples.get(&handle).unwrap().clone();
+        samples.insert(&handle, late).unwrap();
+        let player = app
+            .world_mut()
+            .spawn((TestPool, SamplePlayer::new(handle.clone()).looping()))
+            .id();
+
+        until(&mut app, "it plays", &|app| {
+            let plays = app.world().get::<Sampler>(player).is_some();
+            assert!(!plays || at(app) == Some(new), "it plays at the old rate");
+            plays
+        });
     }
 
     #[test]

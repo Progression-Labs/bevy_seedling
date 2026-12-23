@@ -40,6 +40,7 @@ impl Plugin for GraphPlugin {
                 Last,
                 add_default_transforms.before(crate::SeedlingSystems::Acquire),
             )
+            .add_observer(connect_io::<crate::platform::GraphReady>)
             .add_observer(connect_io::<StreamStartEvent>)
             .add_observer(connect_io::<StreamRestartEvent>);
     }

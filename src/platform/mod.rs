@@ -99,7 +99,17 @@ pub(crate) trait StreamBackend: 'static {
     /// The device a configuration names for a side, the default included.
     type Device: Clone + PartialEq + Send + Sync + 'static;
 
-    /// Open and start the devices of `config`. An input that will not open is an error.
+    /// The longest [`StreamBackend::open`] waits for one device. A backend that opens its devices
+    /// as it starts waits for none there.
+    const START_TIMEOUT: Duration = Duration::from_secs(1);
+
+    /// How long the sound system gets to answer at all: longer than every device a configuration
+    /// can come to takes to be given up in turn (a named and a default one for each side), and as
+    /// long as one of them again for the system itself.
+    const STUCK: Duration = Self::START_TIMEOUT.saturating_mul(4 + 1);
+
+    /// Open and start the devices of `config`. An input that will not open is an error, and so is
+    /// a device an earlier call still waits for, at once.
     fn open(config: Self::Config) -> Result<Self::Opened, Self::Error>;
 
     /// Put the graph on open devices, returning the stream with its sample rate.
@@ -126,13 +136,19 @@ pub(crate) trait StreamBackend: 'static {
     /// input for a default one. `None` when there is no choice left. This may ask the host which
     /// device is the default, so it is called where [`StreamBackend::open`] is.
     fn without(config: &Self::Config, side: Side) -> Option<Self::Config>;
+
+    /// Someone asked for every device again: [`StreamBackend::open`] opens even one that an
+    /// earlier call still waits for.
+    fn retry_unanswered() {}
 }
 
 /// Audio that is silent because its stream is not there: being opened, or not to be had.
 ///
 /// A stream is opened off the main loop: devices take tens of milliseconds to open, and some
 /// never do. No frame waits for one. Audio is silent from the start or restart until the stream
-/// is there, and [`StreamRestartEvent`] says when it is, for the first stream too.
+/// is there. The first one there sends [`StreamStartEvent`] (as does giving it up: audio then
+/// starts at a rate of its own), every later one [`StreamRestartEvent`]. Samples load from the
+/// first of them on, since they are resampled to the stream's rate as they load.
 ///
 /// A device that cannot be opened (one that is there and gives no configuration, one unplugged
 /// under a restart, a microphone that never starts), or an output that stops within
@@ -157,15 +173,16 @@ pub(crate) trait StreamBackend: 'static {
 /// being built counts as one more failure, so a device that fails as soon as it opens backs off
 /// the same way. A stream back up is logged at info.
 ///
-/// A sound system that has not answered at all after [`StreamOutage::STUCK`] is said once; from
-/// then on a changed configuration or a [`RestartAudioStream`] starts afresh instead of waiting
-/// for the answer.
+/// A sound system that has not answered at all in the time all of its devices could take is said
+/// once, and a configuration changed or a [`RestartAudioStream`] sent since it was asked, or from
+/// then on, starts afresh instead of waiting for the answer.
 ///
 /// While silent, [`SeedlingSystems::Queue`] and [`SeedlingSystems::Flush`] do not run: nothing
 /// would process the events, and Firewheel would keep them until a stream took them. Parameter
 /// changes wait in the components' diff baselines and go out as one diff when the stream is
 /// back, and [`PreStreamRestartEvent`][crate::context::PreStreamRestartEvent] is not sent for
-/// the retries (the snapshot taken when the stream was lost stands).
+/// the retries (the snapshot taken when the stream was lost stands). A microphone given up stays
+/// given up through them.
 ///
 /// [`SeedlingSystems::Queue`]: crate::SeedlingSystems::Queue
 /// [`SeedlingSystems::Flush`]: crate::SeedlingSystems::Flush
@@ -174,6 +191,8 @@ pub struct StreamOutage {
     outage: Option<Outage>,
     /// A stream is being opened.
     opening: bool,
+    /// [`StreamStartEvent`] was sent.
+    started: bool,
     /// When the playing stream was built, and how many failures came before it.
     built: Option<(Instant, u32)>,
     /// What the playing stream goes without.
@@ -243,6 +262,14 @@ impl<D: Clone + PartialEq> GivenUp<D> {
             self.lost.push((side, device, reason));
         }
     }
+
+    /// What stays given up when no stream could be built: every output is tried again, since one
+    /// of them has to be back for there to be sound, but not a microphone, which each retry would
+    /// wait for.
+    fn after_failure(mut self) -> Self {
+        self.lost.retain(|(side, ..)| *side == Side::Input);
+        self
+    }
 }
 
 #[derive(Debug)]
@@ -256,9 +283,6 @@ impl StreamOutage {
     pub const FIRST_RETRY: Duration = Duration::from_secs(1);
     /// The longest wait between retries.
     pub const MAX_RETRY: Duration = Duration::from_secs(30);
-    /// How long the sound system gets to answer at all: longer than every device of a
-    /// configuration takes to be given up in turn.
-    pub const STUCK: Duration = Duration::from_secs(12);
 
     /// Whether audio is silent for want of a stream, one being opened included.
     pub fn is_silent(&self) -> bool {
@@ -382,6 +406,12 @@ pub fn stream_playing(outage: Option<Res<StreamOutage>>) -> bool {
     outage.is_none_or(|outage| !outage.is_silent())
 }
 
+/// A run condition: [`SampleRate`] is not about to be another stream's (none is being opened). For
+/// what makes samples at that rate itself; loaded ones see to it on their own.
+pub fn sample_rate_known(outage: Option<Res<StreamOutage>>) -> bool {
+    outage.is_none_or(|outage| !outage.is_opening())
+}
+
 /// Give a backend its stream's start (in [`PostStartup`]), its restart (in [`PostUpdate`], when
 /// [`AudioStreamConfig`] changes or [`RestartAudioStream`] is triggered) and its retries while
 /// silent ([`StreamOutage`]). Each opens the stream on a thread of its own, and [`poll_opening`]
@@ -438,7 +468,7 @@ struct Job<B: StreamBackend> {
 
 impl<B: StreamBackend> Job<B> {
     fn stuck(&self) -> bool {
-        self.since.elapsed() >= StreamOutage::STUCK
+        self.since.elapsed() >= B::STUCK
     }
 }
 
@@ -490,10 +520,9 @@ fn open_stream<B: StreamBackend>(
         let next = B::side(&error, &config)
             .and_then(|side| Some((side, B::device(&config, side)?, B::without(&config, side)?)));
         let Some((side, device, next)) = next else {
-            // Nothing opened: the next try tries everything again.
             return Answer {
                 opened: Err(errors.join("; then ")),
-                given_up: GivenUp::default(),
+                given_up: given_up.after_failure(),
             };
         };
         given_up.give_up(side, device, error.to_string());
@@ -533,18 +562,34 @@ fn begin_opening<B: StreamBackend>(
     outage.opening = true;
 }
 
-/// Start the graph, at [`StreamBackend::silent_rate`] so its I/O is wired and samples load, and
-/// begin to open its stream, which sends [`StreamRestartEvent`] with its own rate.
+/// Wire the graph's I/O, and begin to open its stream, which says at which rate audio starts
+/// ([`say_started`]). [`SampleRate`] is there from now on, a guess until then.
 fn start_stream<B: StreamBackend>(
     mut context: ResMut<AudioContext>,
     config: Res<AudioStreamConfig<B::Config>>,
     mut outage: ResMut<StreamOutage>,
     mut opening: ResMut<Opening<B>>,
     given_up: Res<GivenUp<B::Device>>,
-    commands: Commands,
+    mut commands: Commands,
 ) {
     begin_opening(&mut context, &config, &given_up, &mut opening, &mut outage);
-    initialize_stream(SampleRate::new(B::silent_rate(&config.0)), commands);
+    commands.insert_resource(SampleRate::new(B::silent_rate(&config.0)));
+    commands.trigger(GraphReady);
+}
+
+/// The graph can be wired to its I/O, whose stream may still be to come.
+#[derive(Event)]
+pub(crate) struct GraphReady;
+
+/// Say that audio starts, at the rate of its stream or, without one, at the one it is given, if
+/// that was not said yet.
+fn say_started(outage: &mut StreamOutage, sample_rate: &SampleRate, commands: &mut Commands) {
+    if !outage.started {
+        outage.started = true;
+        commands.trigger(StreamStartEvent {
+            sample_rate: sample_rate.get(),
+        });
+    }
 }
 
 fn restart_stream<B: StreamBackend>(
@@ -580,18 +625,26 @@ fn poll_opening<B: StreamBackend>(
     let answer = match answer {
         Ok(answer) => answer,
         Err(mpsc::TryRecvError::Empty) => {
-            if job.stuck() && !job.said {
+            if !job.stuck() {
+                return;
+            }
+            if !job.said {
                 job.said = true;
                 warn!(
                     "the sound system has not answered in {:?}; audio is silent until it does",
-                    StreamOutage::STUCK
+                    B::STUCK
                 );
+                // What waits for samples does not wait for a sound system that is not there.
+                say_started(&mut outage, &sample_rate, &mut commands);
+            }
+            if job.again.is_some() {
+                begin_opening(&mut context, &config, &given_up, &mut opening, &mut outage);
             }
             return;
         }
         Err(mpsc::TryRecvError::Disconnected) => Answer {
             opened: Err("opening the stream panicked".into()),
-            given_up: GivenUp::default(),
+            given_up: given_up.clone().after_failure(),
         },
     };
     let again = job.again;
@@ -615,7 +668,11 @@ fn poll_opening<B: StreamBackend>(
 
     let (opened, played) = match opened {
         Ok(opened) => opened,
-        Err(error) => return outage.failed(&error),
+        Err(error) => {
+            outage.failed(&error);
+            say_started(&mut outage, &sample_rate, &mut commands);
+            return;
+        }
     };
     let started = context.with_store(move |context, store| {
         B::start(context, opened).map(|(stream, rate)| {
@@ -640,10 +697,13 @@ fn poll_opening<B: StreamBackend>(
 
             let previous_rate = sample_rate.get();
             sample_rate.set(current_rate);
-            commands.trigger(StreamRestartEvent {
-                previous_rate,
-                current_rate,
-            });
+            if outage.started {
+                commands.trigger(StreamRestartEvent {
+                    previous_rate,
+                    current_rate,
+                });
+            }
+            say_started(&mut outage, &sample_rate, &mut commands);
         }
         Err(error) => {
             // A backend that opens its devices as it starts says here which one will not.
@@ -656,8 +716,9 @@ fn poll_opening<B: StreamBackend>(
                     begin_opening(&mut context, &config, &given_up, &mut opening, &mut outage);
                 }
                 None => {
-                    *given_up = GivenUp::default();
+                    *given_up = given_up.clone().after_failure();
                     outage.failed(&error);
+                    say_started(&mut outage, &sample_rate, &mut commands);
                 }
             }
         }
@@ -675,7 +736,7 @@ fn retry_stream<C: Send + Sync + 'static>(
 }
 
 /// A backend asks for a restart when its stream stops, and so may anyone to try the configured
-/// devices again. While silent the retry decides when the stream is built next. An output that
+/// devices again, those given up included. While silent the retry decides when. An output that
 /// stops within [`StreamOutage::FIRST_RETRY`] of being built on the configured device gives it up
 /// for the default at once; one that does on the default is one more failure rather than a
 /// rebuild this frame.
@@ -688,6 +749,7 @@ fn observe_restart<B: StreamBackend>(
 ) {
     if let Some(job) = &mut opening.0 {
         *given_up = GivenUp::default();
+        B::retry_unanswered();
         job.again = Some(Again::Forget);
         if job.stuck() {
             config.set_changed();
@@ -695,6 +757,8 @@ fn observe_restart<B: StreamBackend>(
         return;
     }
     if outage.is_silent() {
+        *given_up = GivenUp::default();
+        B::retry_unanswered();
         return;
     }
     const STOPPED: &str = "the stream stopped within a second of starting";
@@ -711,6 +775,7 @@ fn observe_restart<B: StreamBackend>(
         return;
     }
     *given_up = GivenUp::default();
+    B::retry_unanswered();
     config.set_changed();
 }
 
@@ -758,22 +823,28 @@ mod test {
         Dead(Gate),
     }
 
+    /// Whether it is open, and how often it was waited at.
     #[derive(Clone, Default)]
-    struct Gate(Arc<(Mutex<bool>, Condvar)>);
+    struct Gate(Arc<(Mutex<bool>, Condvar)>, Arc<AtomicU32>);
 
     impl Gate {
+        fn waits(&self) -> u32 {
+            self.1.load(Ordering::Relaxed)
+        }
+
         fn open(&self) {
             *self.0.0.lock().unwrap() = true;
             self.0.1.notify_all();
         }
 
         fn wait(&self) {
+            self.1.fetch_add(1, Ordering::Relaxed);
             let gate = self.0.0.lock().unwrap();
             drop(self.0.1.wait_while(gate, |open| !*open).unwrap());
         }
     }
 
-    const DEAD: &str = "audio input device Webcam: it did not start within 2 s";
+    const DEAD: &str = "audio input device Webcam: it did not start within 5 s";
 
     struct Failed(Side, &'static str);
 
@@ -799,12 +870,6 @@ mod test {
 
         fn open(output: Output) -> Result<NonZeroU32, Failed> {
             output.builds.fetch_add(1, Ordering::Relaxed);
-            if !output.server.0.load(Ordering::Relaxed) {
-                return Err(Failed(
-                    Side::Output,
-                    "Failed to build audio stream: PulseAudio disconnected",
-                ));
-            }
             match output
                 .input
                 .map(|input| input.named.unwrap_or(input.default))
@@ -820,6 +885,13 @@ mod test {
                     ));
                 }
                 Some(Microphone::Opens) | None => {}
+            }
+            // After the microphone, as Firewheel opens them.
+            if !output.server.0.load(Ordering::Relaxed) {
+                return Err(Failed(
+                    Side::Output,
+                    "Failed to build audio stream: PulseAudio disconnected",
+                ));
             }
             match &output.device {
                 Some(device) if !device.0.load(Ordering::Relaxed) => Err(Failed(
@@ -882,8 +954,9 @@ mod test {
         }
     }
 
+    /// Each start (at a rate, from none) and restart (from one rate to another) said.
     #[derive(Resource, Default)]
-    struct Restarts(Vec<(NonZeroU32, NonZeroU32)>);
+    struct Restarts(Vec<(Option<NonZeroU32>, NonZeroU32)>);
 
     fn app(server: &SoundServer) -> App {
         app_on(Output {
@@ -907,7 +980,12 @@ mod test {
             |restart: On<StreamRestartEvent>, mut restarts: ResMut<Restarts>| {
                 restarts
                     .0
-                    .push((restart.previous_rate, restart.current_rate));
+                    .push((Some(restart.previous_rate), restart.current_rate));
+            },
+        )
+        .add_observer(
+            |start: On<StreamStartEvent>, mut restarts: ResMut<Restarts>| {
+                restarts.0.push((None, start.sample_rate));
             },
         );
         add_stream_lifecycle::<Flaky>(&mut app);
@@ -1008,14 +1086,17 @@ mod test {
         settle(&mut app);
         assert_eq!(outage(&app).failures(), 2, "the retry failed and backs off");
         retry_later(&mut app);
-        assert!(app.world().resource::<Restarts>().0.is_empty());
+        assert_eq!(app.world().resource::<Restarts>().0, [(None, SILENT)]);
 
         server.0.store(true, Ordering::Relaxed);
         retry_now(&mut app);
         settle(&mut app);
         assert!(!outage(&app).is_silent(), "the retry built the stream");
         assert_eq!(rate(&app), BUILT);
-        assert_eq!(app.world().resource::<Restarts>().0, [(SILENT, BUILT)]);
+        assert_eq!(
+            app.world().resource::<Restarts>().0,
+            [(None, SILENT), (Some(SILENT), BUILT)]
+        );
         app.update();
         assert!(flushes(&app) > 0, "events flow again");
 
@@ -1338,13 +1419,13 @@ mod test {
         assert_eq!(outage(&app).microphone(), None);
         assert_eq!(
             app.world().resource::<Restarts>().0,
-            [(SILENT, DEVICE)],
+            [(None, DEVICE)],
             "one stream, not one for each"
         );
     }
 
     /// A sound system that never answers at all is left behind: after
-    /// [`StreamOutage::STUCK`] another choice starts afresh, and the late answer is dropped.
+    /// [`StreamBackend::STUCK`] another choice starts afresh, and the late answer is dropped.
     #[test]
     fn another_choice_does_not_wait_for_a_stuck_one() {
         let gate = Gate::default();
@@ -1363,9 +1444,15 @@ mod test {
             job.since -= age;
             job.said
         };
-        assert!(!said(&mut app, StreamOutage::STUCK));
+        assert!(!said(&mut app, Flaky::STUCK));
+        assert!(app.world().resource::<Restarts>().0.is_empty());
         app.update();
         assert!(said(&mut app, Duration::ZERO), "it is said, once");
+        assert_eq!(
+            app.world().resource::<Restarts>().0,
+            [(None, SILENT)],
+            "samples load without it"
+        );
 
         app.world_mut()
             .resource_mut::<AudioStreamConfig<Output>>()
@@ -1378,7 +1465,174 @@ mod test {
         gate.open();
         std::thread::sleep(Duration::from_millis(20));
         app.update();
-        assert_eq!(app.world().resource::<Restarts>().0, [(SILENT, BUILT)]);
+        assert_eq!(
+            app.world().resource::<Restarts>().0,
+            [(None, SILENT), (Some(SILENT), BUILT)]
+        );
+    }
+
+    /// A choice made while the sound system hangs, before it counts as stuck, is opened once it
+    /// does: nobody has to choose again.
+    #[test]
+    fn a_choice_made_before_it_is_stuck_is_opened() {
+        for ask in [false, true] {
+            let gate = Gate::default();
+            let mut app = app_on(Output {
+                server: up(),
+                input: Some(Input {
+                    named: None,
+                    default: Microphone::Dead(gate.clone()),
+                }),
+                ..default()
+            });
+            app.update();
+            let mut config = app.world_mut().resource_mut::<AudioStreamConfig<Output>>();
+            config.0.input = None;
+            app.update();
+            if ask {
+                app.world_mut().trigger(RestartAudioStream);
+            }
+            for _ in 0..10 {
+                app.update();
+            }
+            assert!(outage(&app).is_opening(), "the first is still waited for");
+
+            let mut opening = app.world_mut().resource_mut::<Opening<Flaky>>();
+            opening.0.as_mut().unwrap().since -= Flaky::STUCK;
+            settle(&mut app);
+            assert!(!outage(&app).is_silent());
+            assert_eq!(rate(&app), BUILT);
+            gate.open();
+        }
+    }
+
+    /// While the output cannot be opened, the retries wait for a dead microphone once, not each:
+    /// every wait is seconds and a thread and stream left behind.
+    #[test]
+    fn retries_do_not_wait_for_a_dead_microphone_again() {
+        let (server, gate) = (SoundServer::default(), Gate::default());
+        gate.open();
+        let mut app = app_on(Output {
+            server: server.clone(),
+            input: Some(Input {
+                named: None,
+                default: Microphone::Dead(gate.clone()),
+            }),
+            ..default()
+        });
+        settle(&mut app);
+        for failures in 1..6 {
+            assert_eq!(outage(&app).failures(), failures);
+            retry_now(&mut app);
+            settle(&mut app);
+        }
+        assert_eq!(gate.waits(), 1);
+
+        // The output is back, and the microphone is said to be lost.
+        server.0.store(true, Ordering::Relaxed);
+        retry_now(&mut app);
+        settle(&mut app);
+        assert!(!outage(&app).is_silent());
+        assert_eq!(
+            outage(&app).microphone().map(|lost| lost.reason.as_str()),
+            Some(DEAD)
+        );
+        assert_eq!(gate.waits(), 1);
+
+        // Asked for, it is waited for again.
+        age_stream(&mut app);
+        app.world_mut().trigger(RestartAudioStream);
+        settle(&mut app);
+        assert_eq!(gate.waits(), 2);
+    }
+
+    /// Samples are resampled to the stream's rate as they load, so none loads before that rate is
+    /// known, and what was asked for during startup plays at it. No frame waits for either.
+    #[test]
+    fn nothing_loads_before_the_streams_rate_is_known() {
+        #[derive(PoolLabel, Clone, Debug, PartialEq, Eq, Hash)]
+        struct Startup;
+
+        let gate = Gate::default();
+        let mut app = app_on(Output {
+            server: up(),
+            input: Some(Input {
+                named: None,
+                default: Microphone::Dead(gate.clone()),
+            }),
+            ..default()
+        });
+        let caw = app.world().resource::<AssetServer>().load("caw.ogg");
+        app.world_mut().spawn(SamplerPool(Startup));
+        let player = app
+            .world_mut()
+            .spawn((Startup, SamplePlayer::new(caw.clone()).looping()))
+            .id();
+        let at = |app: &App| {
+            let samples = app.world().resource::<Assets<AudioSample>>();
+            samples.get(&caw).and_then(|s| s.get().sample_rate())
+        };
+        // Longer than it takes to load.
+        for _ in 0..200 {
+            app.update();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(at(&app), None, "loaded at a guess");
+        let known = |app: &mut App| app.world_mut().run_system_cached(sample_rate_known);
+        assert!(!known(&mut app).unwrap());
+
+        gate.open();
+        plays_at(&mut app, player, &at, BUILT);
+        assert!(known(&mut app).unwrap());
+    }
+
+    /// Runs the app until `player` plays, and holds its sample to `rate` when it does.
+    fn plays_at(
+        app: &mut App,
+        player: Entity,
+        at: &dyn Fn(&App) -> Option<NonZeroU32>,
+        rate: NonZeroU32,
+    ) {
+        let start = Instant::now();
+        while app.world().get::<crate::pool::Sampler>(player).is_none() {
+            assert!(start.elapsed().as_secs() < 10, "it never plays");
+            app.update();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(at(app), Some(rate));
+    }
+
+    /// What was asked for while no stream could be built, and so loaded at the silent rate, plays
+    /// at the stream's once there is one.
+    #[test]
+    fn what_waits_through_an_outage_plays_at_the_streams_rate() {
+        #[derive(PoolLabel, Clone, Debug, PartialEq, Eq, Hash)]
+        struct Outage;
+
+        let server = SoundServer::default();
+        let mut app = app(&server);
+        let caw = app.world().resource::<AssetServer>().load("caw.ogg");
+        app.world_mut().spawn(SamplerPool(Outage));
+        let player = app
+            .world_mut()
+            .spawn((Outage, SamplePlayer::new(caw.clone()).looping()))
+            .id();
+        let at = |app: &App| {
+            let samples = app.world().resource::<Assets<AudioSample>>();
+            samples.get(&caw).and_then(|s| s.get().sample_rate())
+        };
+        settle(&mut app);
+        retry_later(&mut app);
+        plays_at(&mut app, player, &at, SILENT);
+
+        server.0.store(true, Ordering::Relaxed);
+        retry_now(&mut app);
+        settle(&mut app);
+        assert!(
+            app.world().get::<crate::pool::Sampler>(player).is_none(),
+            "it still plays what was loaded at the silent rate"
+        );
+        plays_at(&mut app, player, &at, BUILT);
     }
 
     /// Retries back off from a second to half a minute.

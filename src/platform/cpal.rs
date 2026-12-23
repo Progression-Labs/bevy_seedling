@@ -3,7 +3,7 @@
 use bevy_log::{error, warn};
 use firewheel::cpal::{self};
 
-use core::num::NonZeroU32;
+use core::{num::NonZeroU32, time::Duration};
 use firewheel::FirewheelContext;
 
 use crate::{SeedlingSystems, context::AudioContext, platform::*};
@@ -52,6 +52,8 @@ impl StreamBackend for CpalBackend {
     type Error = StartStreamError;
     /// `None`: the default one.
     type Device = Option<DeviceId>;
+
+    const START_TIMEOUT: Duration = cpal::START_TIMEOUT;
 
     fn open(mut config: CpalConfig) -> Result<cpal::OpenCpalStream, StartStreamError> {
         // Without this firewheel-cpal goes on with no input and says so in the log alone; the
@@ -115,6 +117,10 @@ impl StreamBackend for CpalBackend {
             }
         }
         Some(config)
+    }
+
+    fn retry_unanswered() {
+        cpal::retry_unanswered();
     }
 }
 
