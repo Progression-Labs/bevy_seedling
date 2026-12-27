@@ -250,7 +250,7 @@ impl AudioNode for HrtfNode {
         );
 
         let buffer_size = cx.stream_info.max_block_frames.get() as usize;
-        Ok(FyroxHrtfProcessor {
+        let mut processor = FyroxHrtfProcessor {
             renderer,
             attenuation: self.distance_attenuation,
             attenuation_processor: DistanceAttenuatorStereoDsp::new(
@@ -262,8 +262,9 @@ impl AudioNode for HrtfNode {
                 self.coeff_update_factor,
             ),
             muffle_cutoff_hz: self.muffle_cutoff_hz,
-            offset: self.offset,
-            previous_offset: self.offset,
+            distance: 0.0,
+            direction: Vec3::Y,
+            previous_direction: Vec3::Y,
             min_gain: self.min_gain,
             fft_input: Vec::with_capacity(fft_buffer_len),
             fft_output: Vec::with_capacity(buffer_size.max(fft_buffer_len)),
@@ -271,14 +272,21 @@ impl AudioNode for HrtfNode {
             prev_right_samples: Vec::with_capacity(fft_buffer_len),
             sphere_source: config.hrir_sphere.clone(),
             fft_size: config.fft_size.clone(),
-        })
+        };
+        processor.place(self.offset);
+        processor.previous_direction = processor.direction;
+        processor.attenuate();
+        // It starts at its level, not on a slide down from full.
+        processor.attenuation_processor.reset();
+        Ok(processor)
     }
 }
 
 struct FyroxHrtfProcessor {
     renderer: HrtfProcessor,
-    offset: Vec3,
-    previous_offset: Vec3,
+    distance: f32,
+    direction: Vec3,
+    previous_direction: Vec3,
     attenuation: DistanceAttenuation,
     attenuation_processor: DistanceAttenuatorStereoDsp,
     muffle_cutoff_hz: f32,
@@ -291,27 +299,38 @@ struct FyroxHrtfProcessor {
     fft_size: FftSize,
 }
 
+impl FyroxHrtfProcessor {
+    fn place(&mut self, offset: Vec3) {
+        self.distance = offset.length().max(0.01);
+        self.direction = offset.normalize_or(Vec3::Y);
+    }
+
+    /// Works the gain and the muffling out again, after anything they depend on has changed.
+    fn attenuate(&mut self) {
+        self.attenuation_processor.compute_values(
+            self.distance,
+            &self.attenuation,
+            self.muffle_cutoff_hz,
+            self.min_gain,
+        );
+    }
+}
+
 impl AudioNodeProcessor for FyroxHrtfProcessor {
     fn events(&mut self, info: &ProcInfo, events: &mut ProcEvents, _extra: &mut ProcExtra) {
         for patch in events.drain_patches::<HrtfNode>() {
             match patch {
                 HrtfNodePatch::Offset(offset) => {
-                    let distance = offset.length().max(0.01);
-
-                    self.attenuation_processor.compute_values(
-                        distance,
-                        &self.attenuation,
-                        self.muffle_cutoff_hz,
-                        self.min_gain,
-                    );
-
-                    self.offset = offset.normalize_or(Vec3::Y);
+                    self.place(offset);
+                    self.attenuate();
                 }
                 HrtfNodePatch::MuffleCutoffHz(muffle) => {
                     self.muffle_cutoff_hz = muffle;
+                    self.attenuate();
                 }
                 HrtfNodePatch::DistanceAttenuation(a) => {
                     self.attenuation.apply(a);
+                    self.attenuate();
                 }
                 HrtfNodePatch::SmoothSeconds(s) => {
                     self.attenuation_processor
@@ -319,6 +338,7 @@ impl AudioNodeProcessor for FyroxHrtfProcessor {
                 }
                 HrtfNodePatch::MinGain(g) => {
                     self.min_gain = g;
+                    self.attenuate();
                 }
                 HrtfNodePatch::CoeffUpdateFactor(c) => {
                     self.attenuation_processor.set_coeff_update_factor(c);
@@ -360,11 +380,15 @@ impl AudioNodeProcessor for FyroxHrtfProcessor {
                 let context = HrtfContext {
                     source: &self.fft_input,
                     output: &mut self.fft_output[output_start..],
-                    new_sample_vector: hrtf::Vec3::new(self.offset.x, self.offset.y, self.offset.z),
+                    new_sample_vector: hrtf::Vec3::new(
+                        self.direction.x,
+                        self.direction.y,
+                        self.direction.z,
+                    ),
                     prev_sample_vector: hrtf::Vec3::new(
-                        self.previous_offset.x,
-                        self.previous_offset.y,
-                        self.previous_offset.z,
+                        self.previous_direction.x,
+                        self.previous_direction.y,
+                        self.previous_direction.z,
                     ),
                     prev_left_samples: &mut self.prev_left_samples,
                     prev_right_samples: &mut self.prev_right_samples,
@@ -374,7 +398,7 @@ impl AudioNodeProcessor for FyroxHrtfProcessor {
 
                 self.renderer.process_samples(context);
 
-                self.previous_offset = self.offset;
+                self.previous_direction = self.direction;
                 self.fft_input.clear();
             }
         }
@@ -421,6 +445,162 @@ impl AudioNodeProcessor for FyroxHrtfProcessor {
                 HrtfProcessor::new(sphere, self.fft_size.slice_count, self.fft_size.slice_len);
 
             self.renderer = renderer;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audioadapter_buffers::direct::InterleavedSlice;
+    use firewheel::{
+        ActivateInfo, FirewheelConfig, FirewheelContext,
+        backend::BackendProcessInfo,
+        channel_config::ChannelCount,
+        diff::Memo,
+        node::{NodeID, StreamStatus},
+        processor::FirewheelProcessor,
+    };
+    use std::{num::NonZeroU32, time::Duration};
+
+    const FRAMES: usize = 512;
+    const NEAR: Vec3 = Vec3::new(0.0, 0.0, -1.0);
+    const FAR: Vec3 = Vec3::new(0.0, 0.0, -23.0);
+
+    /// A graph run by hand, block by block: noise in, through the node, out.
+    struct Rig {
+        context: FirewheelContext,
+        processor: FirewheelProcessor,
+        id: NodeID,
+        node: Memo<HrtfNode>,
+        noise: u32,
+    }
+
+    impl Rig {
+        fn new(node: HrtfNode) -> Self {
+            let mut context = FirewheelContext::new(FirewheelConfig {
+                num_graph_inputs: ChannelCount::STEREO,
+                ..Default::default()
+            });
+            let processor = context
+                .activate(ActivateInfo {
+                    sample_rate: NonZeroU32::new(48_000).unwrap(),
+                    max_block_frames: NonZeroU32::new(FRAMES as u32).unwrap(),
+                    num_stream_in_channels: 2,
+                    num_stream_out_channels: 2,
+                    input_to_output_latency_seconds: 0.0,
+                })
+                .unwrap();
+            let id = context.add_node(node.clone(), None).unwrap();
+            let (graph_in, graph_out) = (context.graph_in_node_id(), context.graph_out_node_id());
+            for (from, to) in [(graph_in, id), (id, graph_out)] {
+                context.connect(from, to, &[(0, 0), (1, 1)], false).unwrap();
+            }
+            Self {
+                context,
+                processor,
+                id,
+                node: Memo::new(node),
+                noise: 1,
+            }
+        }
+
+        fn patch(&mut self, change: impl FnOnce(&mut HrtfNode)) {
+            change(&mut self.node);
+            self.node
+                .update_memo(&mut self.context.event_queue(self.id));
+        }
+
+        /// The loudness (RMS) of each of the next `count` blocks.
+        fn blocks(&mut self, count: usize) -> Vec<f32> {
+            self.context.update().unwrap();
+            (0..count)
+                .map(|_| {
+                    let mut input = [0.0_f32; FRAMES * 2];
+                    for frame in input.chunks_mut(2) {
+                        // xorshift32
+                        self.noise ^= self.noise << 13;
+                        self.noise ^= self.noise >> 17;
+                        self.noise ^= self.noise << 5;
+                        frame.fill(self.noise as f32 / u32::MAX as f32 - 0.5);
+                    }
+                    let mut output = [0.0_f32; FRAMES * 2];
+                    self.processor.process(
+                        &InterleavedSlice::new(&input, 2, FRAMES).unwrap(),
+                        &mut InterleavedSlice::new_mut(&mut output, 2, FRAMES).unwrap(),
+                        BackendProcessInfo {
+                            frames: FRAMES,
+                            process_timestamp: None,
+                            duration_since_stream_start: Duration::ZERO,
+                            input_stream_status: StreamStatus::empty(),
+                            output_stream_status: StreamStatus::empty(),
+                            dropped_frames: 0,
+                            process_to_playback_delay: None,
+                        },
+                    );
+                    (output.iter().map(|s| s * s).sum::<f32>() / output.len() as f32).sqrt()
+                })
+                .collect()
+        }
+
+        /// The loudness once the smoothing has settled.
+        fn settled(&mut self) -> f32 {
+            self.blocks(20);
+            self.blocks(40).iter().sum::<f32>() / 40.0
+        }
+    }
+
+    fn at(offset: Vec3) -> HrtfNode {
+        HrtfNode {
+            offset,
+            ..Default::default()
+        }
+    }
+
+    fn assert_as_loud(what: &str, a: f32, b: f32) {
+        assert!((a - b).abs() <= 0.05 * b, "{what}: {a} against {b}");
+    }
+
+    #[test]
+    fn a_source_built_far_off_is_as_quiet_as_one_moved_there() {
+        let near = Rig::new(at(NEAR)).settled();
+        let mut moved = Rig::new(at(NEAR));
+        moved.settled();
+        moved.patch(|node| node.offset = FAR);
+        let moved = moved.settled();
+        assert!(moved < 0.3 * near, "23 m off {moved}, 1 m off {near}");
+
+        assert_as_loud("built there", Rig::new(at(FAR)).settled(), moved);
+    }
+
+    #[test]
+    fn a_source_built_far_off_does_not_start_loud() {
+        let mut far = Rig::new(at(FAR));
+        let start = far.blocks(6).into_iter().fold(0.0, f32::max);
+        let settled = far.settled();
+        assert!(start < 1.3 * settled, "starts at {start}, then {settled}");
+    }
+
+    #[test]
+    fn a_change_to_the_attenuation_is_heard_without_a_move() {
+        type Change = fn(&mut HrtfNode);
+        let changes: [(&str, Change); 3] = [
+            ("muffled", |node| node.muffle_cutoff_hz = 200.0),
+            ("a shorter reach", |node| {
+                node.distance_attenuation.reference_distance = 1.0;
+            }),
+            ("under the least gain", |node| node.min_gain = 0.5),
+        ];
+        for (what, change) in changes {
+            let mut still = Rig::new(at(FAR));
+            let before = still.settled();
+            still.patch(change);
+            let after = still.settled();
+            assert!(after < 0.7 * before, "{what}: {before}, then {after}");
+
+            let mut built = at(FAR);
+            change(&mut built);
+            assert_as_loud(what, after, Rig::new(built).settled());
         }
     }
 }

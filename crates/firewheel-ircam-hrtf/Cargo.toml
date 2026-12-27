@@ -50,6 +50,9 @@ bevy_reflect = { git = "https://github.com/bevyengine/bevy", branch = "main", de
   "std",
 ], optional = true }
 
+[dev-dependencies]
+audioadapter-buffers = { version = "3.0", default-features = false }
+
 [features]
 # Enable `Component` derives for the node and configuration
 bevy = ["dep:bevy_ecs", "firewheel/bevy"]
