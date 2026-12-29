@@ -64,7 +64,8 @@ impl Plugin for SeedlingNodesPlugin {
             .register_node_state::<loudness::LoudnessNode, loudness::LoudnessState>();
 
         #[cfg(feature = "hrtf")]
-        app.register_node::<firewheel_ircam_hrtf::HrtfNode>();
+        app.register_node::<firewheel_ircam_hrtf::HrtfNode>()
+            .add_observer(prepare_sphere);
 
         // core Firewheel nodes
         app.register_node::<VolumeNode>()
@@ -89,5 +90,23 @@ impl Plugin for SeedlingNodesPlugin {
                 .register_node::<WhiteNoiseGenNode>()
                 .register_node::<ConvolutionNode>();
         }
+    }
+}
+
+/// The default sphere is made as the stream starts, on a thread of its own: made with the first
+/// sound that is heard through it, it held that frame for 40 ms.
+#[cfg(feature = "hrtf")]
+fn prepare_sphere(start: On<crate::context::StreamStartEvent>) {
+    let rate = start.sample_rate.get();
+    let made = std::thread::Builder::new()
+        .name("hrtf sphere".into())
+        .spawn(move || {
+            let config = firewheel_ircam_hrtf::HrtfConfig::default();
+            if let Err(e) = firewheel_ircam_hrtf::prepare(&config.hrir_sphere, rate) {
+                bevy_log::error!("the HRTF's sphere: {e}");
+            }
+        });
+    if let Err(e) = made {
+        bevy_log::warn!("the HRTF's sphere is made with the first sound: {e}");
     }
 }

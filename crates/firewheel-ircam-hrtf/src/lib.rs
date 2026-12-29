@@ -28,6 +28,7 @@ use firewheel::{
 use glam::Vec3;
 use hrtf::{HrirSphere, HrtfContext, HrtfProcessor};
 use std::io::Cursor;
+use std::sync::{Mutex, PoisonError};
 
 mod subjects;
 
@@ -184,12 +185,35 @@ pub enum HrirSource {
 impl HrirSource {
     fn get_sphere(&self, sample_rate: u32) -> Result<HrirSphere, hrtf::HrtfError> {
         match &self {
-            HrirSource::Embedded(subject) => HrirSphere::new(Cursor::new(*subject), sample_rate),
+            HrirSource::Embedded(subject) => {
+                // Resampling a sphere takes tens of milliseconds, of the frame a sound starts in:
+                // one each subject and rate. Held while one is made, so nobody makes it twice.
+                type Spheres = Vec<((Subject, u32), HrirSphere)>;
+                static SPHERES: Mutex<Spheres> = Mutex::new(Vec::new());
+                let mut spheres = SPHERES.lock().unwrap_or_else(PoisonError::into_inner);
+                let of = (*subject, sample_rate);
+                if let Some((_, sphere)) = spheres.iter().find(|(made, _)| *made == of) {
+                    return Ok(sphere.clone());
+                }
+                let sphere = HrirSphere::new(Cursor::new(*subject), sample_rate)?;
+                spheres.push((of, sphere.clone()));
+                Ok(sphere)
+            }
             HrirSource::InMemory(subject) => {
                 HrirSphere::new(Cursor::new(subject.clone()), sample_rate)
             }
         }
     }
+}
+
+/// Makes `source`'s sphere for a stream of `sample_rate`, so the first node that needs it finds it
+/// there: for a thread nothing waits on, as the stream starts.
+///
+/// # Errors
+///
+/// Fails where the source is not a sphere's data.
+pub fn prepare(source: &HrirSource, sample_rate: u32) -> Result<(), HrtfError> {
+    source.get_sphere(sample_rate).map(drop).map_err(HrtfError)
 }
 
 impl From<Subject> for HrirSource {
@@ -571,6 +595,22 @@ mod tests {
         assert!(moved < 0.3 * near, "23 m off {moved}, 1 m off {near}");
 
         assert_as_loud("built there", Rig::new(at(FAR)).settled(), moved);
+    }
+
+    /// The sphere is resampled once: a node made after another takes a small part of the time.
+    #[test]
+    fn the_second_node_is_made_without_resampling_the_sphere() {
+        // A rate no other test here plays at.
+        let made = |rate: u32| {
+            let from = std::time::Instant::now();
+            let sphere = HrirSource::from(Subject::Irc1040).get_sphere(rate).unwrap();
+            let sphered = from.elapsed();
+            let _node = HrtfProcessor::new(sphere, 4, 128);
+            (sphered, from.elapsed())
+        };
+        let (first, second) = (made(47_000), made(47_000));
+        println!("sphere, node: {first:?} the first time, {second:?} the second");
+        assert!(second.0 * 5 < first.0, "{second:?} after {first:?}");
     }
 
     #[test]
