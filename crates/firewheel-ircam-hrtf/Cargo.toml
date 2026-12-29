@@ -39,7 +39,7 @@ firewheel = { git = "https://github.com/Progression-Labs/Firewheel", branch = "a
   "std",
 ] }
 glam = { version = "0.33", default-features = false, features = ["std"] }
-hrtf = "0.8.1"
+hrtf = { git = "https://github.com/Progression-Labs/hrtf", branch = "aurora" }
 
 # Bevy dependencies
 bevy_ecs = { git = "https://github.com/bevyengine/bevy", branch = "main", default-features = false, features = [

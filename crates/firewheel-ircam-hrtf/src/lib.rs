@@ -183,37 +183,50 @@ pub enum HrirSource {
 }
 
 impl HrirSource {
-    fn get_sphere(&self, sample_rate: u32) -> Result<HrirSphere, hrtf::HrtfError> {
+    fn sphere(&self, sample_rate: u32) -> Result<HrirSphere, hrtf::HrtfError> {
         match &self {
-            HrirSource::Embedded(subject) => {
-                // Resampling a sphere takes tens of milliseconds, of the frame a sound starts in:
-                // one each subject and rate. Held while one is made, so nobody makes it twice.
-                type Spheres = Vec<((Subject, u32), HrirSphere)>;
-                static SPHERES: Mutex<Spheres> = Mutex::new(Vec::new());
-                let mut spheres = SPHERES.lock().unwrap_or_else(PoisonError::into_inner);
-                let of = (*subject, sample_rate);
-                if let Some((_, sphere)) = spheres.iter().find(|(made, _)| *made == of) {
-                    return Ok(sphere.clone());
-                }
-                let sphere = HrirSphere::new(Cursor::new(*subject), sample_rate)?;
-                spheres.push((of, sphere.clone()));
-                Ok(sphere)
-            }
+            HrirSource::Embedded(subject) => HrirSphere::new(Cursor::new(*subject), sample_rate),
             HrirSource::InMemory(subject) => {
                 HrirSphere::new(Cursor::new(subject.clone()), sample_rate)
             }
         }
     }
+
+    /// A renderer over this sphere for a stream of `sample_rate`, a clone of the one kept: they
+    /// share the sphere, which nothing writes.
+    fn renderer(&self, sample_rate: u32, fft: &FftSize) -> Result<HrtfProcessor, HrtfError> {
+        let make = || {
+            let sphere = self.sphere(sample_rate).map_err(HrtfError)?;
+            Ok(HrtfProcessor::new(sphere, fft.slice_count, fft.slice_len))
+        };
+        let HrirSource::Embedded(subject) = self else {
+            return make();
+        };
+        // Resampling a sphere takes tens of milliseconds and its spectra 2.5 more, of the frame a
+        // sound starts in: one is made for each subject, rate and block. Held while one is made, so
+        // nobody makes it twice.
+        type Renderers = Vec<((Subject, u32, usize, usize), HrtfProcessor)>;
+        static RENDERERS: Mutex<Renderers> = Mutex::new(Vec::new());
+        let mut renderers = RENDERERS.lock().unwrap_or_else(PoisonError::into_inner);
+        let of = (*subject, sample_rate, fft.slice_count, fft.slice_len);
+        if let Some((_, renderer)) = renderers.iter().find(|(made, _)| *made == of) {
+            return Ok(renderer.clone());
+        }
+        let renderer = make()?;
+        renderers.push((of, renderer.clone()));
+        Ok(renderer)
+    }
 }
 
-/// Makes `source`'s sphere for a stream of `sample_rate`, so the first node that needs it finds it
-/// there: for a thread nothing waits on, as the stream starts.
+/// Makes what `config`'s nodes share for a stream of `sample_rate`, so the first node that needs it
+/// finds it there: for a thread nothing waits on, as the stream starts.
 ///
 /// # Errors
 ///
 /// Fails where the source is not a sphere's data.
-pub fn prepare(source: &HrirSource, sample_rate: u32) -> Result<(), HrtfError> {
-    source.get_sphere(sample_rate).map(drop).map_err(HrtfError)
+pub fn prepare(config: &HrtfConfig, sample_rate: u32) -> Result<(), HrtfError> {
+    let made = config.hrir_sphere.renderer(sample_rate, &config.fft_size);
+    made.map(drop)
 }
 
 impl From<Subject> for HrirSource {
@@ -260,18 +273,9 @@ impl AudioNode for HrtfNode {
     ) -> Result<impl firewheel::node::AudioNodeProcessor, NodeError> {
         let sample_rate = cx.stream_info.sample_rate.get();
 
-        let sphere = config
-            .hrir_sphere
-            .get_sphere(sample_rate)
-            .map_err(HrtfError)?;
+        let renderer = config.hrir_sphere.renderer(sample_rate, &config.fft_size)?;
 
         let fft_buffer_len = config.fft_size.slice_count * config.fft_size.slice_len;
-
-        let renderer = HrtfProcessor::new(
-            sphere,
-            config.fft_size.slice_count,
-            config.fft_size.slice_len,
-        );
 
         let buffer_size = cx.stream_info.max_block_frames.get() as usize;
         let mut processor = FyroxHrtfProcessor {
@@ -460,15 +464,10 @@ impl AudioNodeProcessor for FyroxHrtfProcessor {
         if stream_info.prev_sample_rate != stream_info.sample_rate {
             let sample_rate = stream_info.sample_rate.get();
 
-            let sphere = self
+            self.renderer = self
                 .sphere_source
-                .get_sphere(sample_rate)
+                .renderer(sample_rate, &self.fft_size)
                 .expect("HRIR data should be in a valid format");
-
-            let renderer =
-                HrtfProcessor::new(sphere, self.fft_size.slice_count, self.fft_size.slice_len);
-
-            self.renderer = renderer;
         }
     }
 }
@@ -597,20 +596,20 @@ mod tests {
         assert_as_loud("built there", Rig::new(at(FAR)).settled(), moved);
     }
 
-    /// The sphere is resampled once: a node made after another takes a small part of the time.
+    /// The sphere is resampled and transformed once: a node made after another costs next to
+    /// nothing.
     #[test]
-    fn the_second_node_is_made_without_resampling_the_sphere() {
+    fn the_second_node_is_made_without_the_work_of_the_first() {
         // A rate no other test here plays at.
         let made = |rate: u32| {
             let from = std::time::Instant::now();
-            let sphere = HrirSource::from(Subject::Irc1040).get_sphere(rate).unwrap();
-            let sphered = from.elapsed();
-            let _node = HrtfProcessor::new(sphere, 4, 128);
-            (sphered, from.elapsed())
+            let source = HrirSource::from(Subject::Irc1040);
+            let _renderer = source.renderer(rate, &FftSize::default()).unwrap();
+            from.elapsed()
         };
         let (first, second) = (made(47_000), made(47_000));
-        println!("sphere, node: {first:?} the first time, {second:?} the second");
-        assert!(second.0 * 5 < first.0, "{second:?} after {first:?}");
+        println!("a renderer: {first:?} the first time, {second:?} the second");
+        assert!(second * 50 < first, "{second:?} after {first:?}");
     }
 
     #[test]

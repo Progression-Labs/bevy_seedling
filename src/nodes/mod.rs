@@ -102,7 +102,7 @@ fn prepare_sphere(start: On<crate::context::StreamStartEvent>) {
         .name("hrtf sphere".into())
         .spawn(move || {
             let config = firewheel_ircam_hrtf::HrtfConfig::default();
-            if let Err(e) = firewheel_ircam_hrtf::prepare(&config.hrir_sphere, rate) {
+            if let Err(e) = firewheel_ircam_hrtf::prepare(&config, rate) {
                 bevy_log::error!("the HRTF's sphere: {e}");
             }
         });
