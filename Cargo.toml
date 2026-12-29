@@ -74,7 +74,7 @@ firewheel = { git = "https://github.com/Progression-Labs/Firewheel", branch = "a
   "spatial_basic_node",
   "scheduled_events",
   "musical_transport",
-  "glam-33",
+  "glam-34",
   "sampler_node",
   "std",
   "tracing",
